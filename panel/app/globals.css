@@ -117,8 +117,9 @@ details > summary { cursor: pointer; }
 .evento .resumen > .foto { grid-column: 1; grid-row: 1 / span 3; align-self: start; }
 .evento .foto { width: 56px; height: 56px; border-radius: 50%; object-fit: cover; background: var(--line); }
 .evento .foto.grande { width: 112px; height: 112px; border-radius: 14px; grid-row: 1 / span 6; }
-.evento .foto.sin { display: grid; place-items: center; font-weight: 600; color: var(--muted); }
-.evento .foto.grande.sin { font-size: 32px; }
+.evento .foto.sin { display: grid; place-items: center; font-weight: 600; font-size: 11px;
+                    letter-spacing: .02em; text-align: center; line-height: 1.1; color: var(--muted); }
+.evento .foto.grande.sin { font-size: 18px; }
 .evento .puesto { font-weight: 400; }
 .evento .pill.aparte { opacity: .7; }
 .evento button.link { border: 0; background: transparent; padding: 0; min-height: 0; font: inherit;

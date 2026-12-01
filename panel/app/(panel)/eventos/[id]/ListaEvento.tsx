@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
-  iniciales, motivos, plano,
+  SIN_FOTO, motivos, plano,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
@@ -166,11 +166,11 @@ export function ListaEvento(
 
 // La foto es de Slack y se pide tal cual a su servidor de imágenes: un <img> normal, sin
 // pasar por el optimizador de Next (que exigiría dar de alta esos dominios). Sin foto, o
-// si no carga, las iniciales.
+// si no carga, "NO PFP".
 function Foto({ url, nombre, grande }: { url: string | null; nombre: string | null; grande: boolean }) {
   const [rota, setRota] = useState(false);
   const clase = `foto${grande ? " grande" : ""}`;
-  if (!url || rota) return <span className={`${clase} sin`} aria-hidden="true">{iniciales(nombre)}</span>;
+  if (!url || rota) return <span className={`${clase} sin`}>{SIN_FOTO}</span>;
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img className={clase} src={url} alt={nombre ? `Photo of ${nombre}` : ""} loading="lazy"

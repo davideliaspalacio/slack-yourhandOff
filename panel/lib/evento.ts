@@ -50,9 +50,10 @@ export type Nota = {
 };
 
 // La foto de perfil de Slack. La dirección la guardó el worker tal como la da Slack;
-// antes de ponerla en un `src` se comprueba que es una imagen https de Slack (o de
-// Gravatar, que es lo que Slack usa para quien no subió foto).
-const HOSTS_FOTO = ["slack-edge.com", "slack.com", "gravatar.com"];
+// antes de ponerla en un `src` se comprueba que es una imagen https del servidor donde
+// Slack guarda las fotos que sube la gente. El avatar de colores de quien no subió foto
+// vive en otro servidor y no cuenta: no sirve para reconocer a nadie.
+const HOSTS_FOTO = ["avatars.slack-edge.com"];
 export function fotoSegura(url: unknown): string | null {
   if (typeof url !== "string" || !url || url.length > 500 || /[\s<>"']/.test(url)) return null;
   let partes: URL;
@@ -66,10 +67,8 @@ export function fotoSegura(url: unknown): string | null {
   return HOSTS_FOTO.some((h) => host === h || host.endsWith(`.${h}`)) ? url : null;
 }
 
-// Las iniciales, para quien no tiene foto.
-export const iniciales = (nombre: string | null | undefined) =>
-  (nombre ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? "").join("") || "?";
+// Lo que se enseña en el sitio de la foto cuando la persona no tiene.
+export const SIN_FOTO = "NO PFP";
 
 // Los primeros de la lista: a quién buscar en persona.
 export const TOP = 20;

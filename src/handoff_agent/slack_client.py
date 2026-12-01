@@ -341,7 +341,14 @@ class FoundersClubReader:
             email=profile.get("email") or "",
             is_bot=bool(user.get("is_bot")),
             deleted=bool(user.get("deleted")),
-            image=profile.get("image_192") or profile.get("image_72") or "",
+            # Solo una foto que la persona subió: quien no tiene, en Slack lleva un
+            # avatar de colores que no sirve para reconocer a nadie (el panel dice
+            # "NO PFP").
+            image=(
+                ""
+                if profile.get("is_custom_image") is False
+                else profile.get("image_192") or profile.get("image_72") or ""
+            ),
         )
 
     def permalink(self, channel: str, ts: str) -> str | None:
