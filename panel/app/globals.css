@@ -122,6 +122,12 @@ details > summary { cursor: pointer; }
 .evento .foto.grande.sin { font-size: 18px; }
 .evento .puesto { font-weight: 400; }
 .evento .pill.aparte { opacity: .7; }
+/* El puntaje: verde es bueno, como espera quien lo lee. */
+.evento .pill.puntos { font-weight: 600; }
+.evento .pill.puntos.alto { border-color: var(--baja); color: var(--baja); }
+.evento .pill.puntos.medio { border-color: var(--media); color: var(--media); }
+.evento .pill.puntos.bajo { color: var(--muted); }
+.evento .conocido { color: var(--accent); font-weight: 600; }
 .evento button.link { border: 0; background: transparent; padding: 0; min-height: 0; font: inherit;
                       color: var(--accent); cursor: pointer; }
 .evento .razon { color: var(--media); font-weight: 600; }

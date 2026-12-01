@@ -171,6 +171,96 @@ def test_an_expired_credential_propagates(lista, reader):
         lista_evento.sincronizar(reader)
 
 
+# --- clientes y gente con la que ya se habló (0044) ---
+
+
+class FakeHubSpot:
+    def __init__(self, clientes=(), con_deal=(), oportunidades=(), error=None):
+        self.respuestas = {
+            ("lifecyclestage", "customer"): list(clientes),
+            ("num_associated_deals", "0"): list(con_deal),
+            ("lifecyclestage", "opportunity"): list(oportunidades),
+        }
+        self.error = error
+        self.llamadas = 0
+
+    def empresas_donde(self, propiedad, operador, valor, maximo=1000):
+        self.llamadas += 1
+        if self.error:
+            raise self.error
+        return self.respuestas[(propiedad, valor)]
+
+
+def empresa(nombre, dominio=""):
+    return {"nombre": nombre, "dominio": dominio}
+
+
+def crm_de(uid):
+    fila = db.fetch_one(
+        "select tipo, crm, crm_empresa, puntos from lista_asistentes_vista "
+        "where slack_user_id = %s",
+        (uid,),
+    )
+    return fila["tipo"], fila["crm"], fila["crm_empresa"]
+
+
+def test_a_client_is_found_by_domain_and_leaves_the_ranking(lista, reader):
+    persona = con_dossier("UADA", "Ada Ruiz", puntuacion=3, vacantes=2)
+    db.execute(
+        "update prospects set company_name = 'Integrated GTM Solutions', "
+        "company_domain = 'https://www.igtms.com/' where id = %s",
+        (persona["id"],),
+    )
+    lista_evento.sincronizar(reader)
+    hub = FakeHubSpot(clientes=[empresa("Integrated Go-To-Market Solutions", "igtms.com")])
+    assert lista_evento.cruzar_crm(hub) == 1
+    assert crm_de("UADA") == ("cliente", "cliente", "Integrated Go-To-Market Solutions")
+    fila = db.fetch_one("select puntos from lista_asistentes_vista where slack_user_id = 'UADA'")
+    assert fila["puntos"] == 0
+
+
+def test_a_company_with_a_deal_is_known_but_stays_a_prospect(lista, reader):
+    persona = con_dossier("UBEN", "Ben Soto", puntuacion=2)
+    db.execute("update prospects set company_name = 'Apt 122' where id = %s", (persona["id"],))
+    lista_evento.sincronizar(reader)
+    hub = FakeHubSpot(con_deal=[empresa("APT-122", "apt-122.com")])
+    lista_evento.cruzar_crm(hub)
+    assert crm_de("UBEN") == ("prospecto", "conocido", "APT-122")
+
+
+def test_a_client_wins_over_a_deal_and_the_rest_is_left_alone(lista, reader):
+    persona = con_dossier("UADA", "Ada Ruiz")
+    db.execute("update prospects set company_domain = 'acme.com' where id = %s", (persona["id"],))
+    lista_evento.sincronizar(reader)
+    acme = empresa("Acme", "acme.com")
+    lista_evento.cruzar_crm(FakeHubSpot(clientes=[acme], con_deal=[acme], oportunidades=[acme]))
+    assert crm_de("UADA")[:2] == ("cliente", "cliente")
+    assert crm_de("UBEN") == ("prospecto", None, None)
+
+
+def test_the_crm_is_not_asked_again_before_its_time(lista, reader):
+    lista_evento.sincronizar(reader)
+    hub = FakeHubSpot()
+    lista_evento.cruzar_crm(hub)
+    lista_evento.cruzar_crm(hub)
+    assert hub.llamadas == 3
+
+
+def test_a_crm_failure_keeps_what_was_marked_and_waits(lista, reader):
+    lista_evento.sincronizar(reader)
+    db.execute("update lista_asistentes set crm = 'cliente' where slack_user_id = 'UADA'")
+    roto = FakeHubSpot(error=lista_evento.hubspot.HubSpotPausado("apagado"))
+    assert lista_evento.cruzar_crm(roto) == 0
+    assert lista_evento.cruzar_crm(roto) == 0
+    assert roto.llamadas == 1
+    assert asistentes()["UADA"]["crm"] == "cliente"
+
+
+def test_a_manual_mark_can_say_client(panel):
+    as_user(ALLOWED, "select panel_lista_marca(%s, 'UADA', 'cliente')", (panel,))
+    assert tipo_y_puntos("UADA")[0] == "cliente"
+
+
 # --- la cola y la entrega ---
 
 

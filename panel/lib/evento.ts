@@ -35,12 +35,24 @@ export type Asistente = {
   tipo: Tipo;
   marca: Tipo | null;
   puntos: number;
+  // Lo que dice HubSpot de su empresa (0044): cliente, o "conocido" si ya hubo un deal
+  // que no cerró. `crm_empresa` es el nombre de esa empresa en HubSpot.
+  crm: "cliente" | "conocido" | null;
+  crm_empresa: string | null;
 };
 
-export type Tipo = "prospecto" | "competidor" | "club";
+export type Tipo = "prospecto" | "competidor" | "club" | "cliente";
 export const TIPO_LABELS: Record<Tipo, string> = {
-  prospecto: "Prospect", competidor: "Possible competitor", club: "Club staff",
+  prospecto: "Prospect", competidor: "Possible competitor", club: "Club staff", cliente: "Client",
 };
+
+// Ya hubo una conversación con su empresa (un deal en HubSpot) y no es cliente.
+export const yaConocido = (a: Asistente) => a.tipo === "prospecto" && a.crm === "conocido";
+
+// El color del puntaje: verde es bueno. Los cortes siguen cómo suma la vista: 60 es
+// "encaje alto y contratando" o "pidió ayuda y algo más".
+export const nivelPuntos = (puntos: number) =>
+  puntos >= 60 ? "alto" : puntos >= 30 ? "medio" : "bajo";
 
 // Quién cuenta para el ranking: ni competidores, ni gente del club, ni descartados.
 export const enRanking = (a: Asistente) => a.tipo === "prospecto" && a.estado !== "descartado";

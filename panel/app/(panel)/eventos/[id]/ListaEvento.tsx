@@ -4,15 +4,16 @@ import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
-  SIN_FOTO, motivos, plano,
+  SIN_FOTO, motivos, nivelPuntos, plano, yaConocido,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
 
-type Filtro = "top" | "todos" | "pendientes" | "hablados" | "aparte";
+type Filtro = "top" | "clientes" | "conocidos" | "todos" | "pendientes" | "hablados" | "aparte";
 const FILTROS: [Filtro, string][] = [
-  ["top", `Top ${TOP}`], ["todos", "Everyone"], ["pendientes", "Not yet"], ["hablados", "Talked to"],
+  ["top", `Top ${TOP}`], ["clientes", "Clients"], ["conocidos", "Met before"],
+  ["todos", "Everyone"], ["pendientes", "Not yet"], ["hablados", "Talked to"],
   ["aparte", "Competitors & club"],
 ];
 
@@ -67,7 +68,9 @@ export function ListaEvento(
     // Buscar manda sobre el filtro: quien teclea un nombre quiere a esa persona.
     if (terminos.length) return terminos.every((t) => texto.includes(t));
     if (filtro === "top") return puesto != null && puesto <= TOP;
-    if (filtro === "aparte") return a.tipo !== "prospecto";
+    if (filtro === "clientes") return a.tipo === "cliente";
+    if (filtro === "conocidos") return yaConocido(a);
+    if (filtro === "aparte") return a.tipo === "competidor" || a.tipo === "club";
     if (filtro === "pendientes") return puesto != null && !hablado(a);
     if (filtro === "hablados") return hablado(a);
     return true;
@@ -206,17 +209,28 @@ function Persona({
           </span>
           {hablado
             ? <span className="pill contactado">Talked</span>
+            : a.tipo === "cliente"
+              ? <span className="pill cliente">Client</span>
             : a.tipo !== "prospecto"
               ? <span className="pill aparte">{TIPO_LABELS[a.tipo]}</span>
-            : a.encaje != null
-              ? <span className={`pill fit-${a.encaje}`}>Fit {a.encaje}/3</span>
+            : a.dossier_version != null || a.puntos > 0
+              ? <span className={`pill puntos ${nivelPuntos(a.puntos)}`}>Score {a.puntos}</span>
               : <span className="pill">No dossier</span>}
         </span>
         <span className="muted">
           {[cargo, empresa].filter(Boolean).join(" · ") || "—"}
         </span>
+        {yaConocido(a) && (
+          <span className="conocido">
+            Met before{a.crm_empresa ? `: ${a.crm_empresa} has a deal in HubSpot` : ""}
+          </span>
+        )}
+        {a.tipo === "cliente" && (
+          <span className="conocido">
+            Client{a.crm_empresa ? `: ${a.crm_empresa}` : ""}
+          </span>
+        )}
         {a.tipo === "prospecto" && razones.map((r) => <span key={r} className="razon">{r}</span>)}
-        {a.estado === "cliente" && <span className="razon">Already a client</span>}
         {a.estado === "descartado" && <span className="muted">Discarded in the panel</span>}
         {notas.length > 0 && !abierto && (
           <span className="muted">📝 {notas[notas.length - 1].texto}</span>
@@ -231,6 +245,12 @@ function Persona({
             </blockquote>
           )}
           {a.resumen && <p>{a.resumen}</p>}
+          {a.tipo === "prospecto" && (
+            <p className="muted">
+              Score {a.puntos} of 100 (higher is better)
+              {a.encaje != null && <> · Fit {a.encaje} of 3</>}
+            </p>
+          )}
           {a.razon && <p className="muted">Fit: {a.razon}</p>}
           <p className="muted">
             {[a.sector, a.ubicacion, a.empleados_aprox ? `~${a.empleados_aprox} people` : null,
@@ -277,8 +297,11 @@ function Persona({
                 </button>{" · "}
                 <button type="button" className="link" onClick={() => alCambiarTipo("club")}>
                   Mark as club staff
+                </button>{" · "}
+                <button type="button" className="link" onClick={() => alCambiarTipo("cliente")}>
+                  Mark as client
                 </button></>
-              : <>{TIPO_LABELS[a.tipo]}: left out of the ranking.{" "}
+              : <>{TIPO_LABELS[a.tipo]}: left out of the prospect ranking.{" "}
                 <button type="button" className="link" onClick={() => alCambiarTipo("prospecto")}>
                   This is a prospect
                 </button></>}

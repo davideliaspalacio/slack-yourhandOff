@@ -456,6 +456,52 @@ class HubSpot:
         )
         return _primer_id(cuerpo)
 
+    def empresas_donde(
+        self, propiedad: str, operador: str, valor: str, maximo: int = 1000
+    ) -> list[dict]:
+        """Las empresas que cumplen un filtro, con su nombre y su dominio. Solo lee.
+
+        Para saber quién es cliente o con quién ya hubo un deal (0044): las etapas y la
+        cuenta de deals viven en la empresa, así que no hace falta permiso de deals.
+        Pagina con `after` hasta `maximo`; cada página es una llamada del tope diario.
+        """
+        empresas: list[dict] = []
+        after: str | None = None
+        while len(empresas) < maximo:
+            cuerpo = self._llamar(
+                "POST",
+                "/crm/v3/objects/companies/search",
+                json={
+                    "filterGroups": [
+                        {
+                            "filters": [
+                                {"propertyName": propiedad, "operator": operador, "value": valor}
+                            ]
+                        }
+                    ],
+                    "properties": ["name", "domain", "lifecyclestage"],
+                    "limit": 100,
+                    **({"after": after} if after else {}),
+                },
+            )
+            resultados = (cuerpo or {}).get("results")
+            if not isinstance(resultados, list) or not resultados:
+                break
+            for fila in resultados:
+                props = fila.get("properties") if isinstance(fila, dict) else None
+                if isinstance(props, dict):
+                    empresas.append(
+                        {
+                            "nombre": str(props.get("name") or "").strip(),
+                            "dominio": normalizar_dominio(props.get("domain") or ""),
+                        }
+                    )
+            siguiente = ((cuerpo or {}).get("paging") or {}).get("next") or {}
+            after = siguiente.get("after") if isinstance(siguiente, dict) else None
+            if not after:
+                break
+        return empresas[:maximo]
+
     def crear_o_actualizar_empresa(self, dominio: str, propiedades: dict | None = None) -> str:
         """Id de la empresa, creada o actualizada. Nunca crea a ciegas.
 

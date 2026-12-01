@@ -308,6 +308,15 @@ def _listas_evento(reader) -> None:
         )
     for error in resultado.errores:
         logger.warning("listas de evento: %s", error)
+    try:
+        # Quién es cliente y con quién ya hubo un deal (0044). Solo lee de HubSpot, a
+        # su propio ritmo, y con HubSpot apagado no hace nada.
+        marcados = lista_evento.cruzar_crm()
+    except Exception:
+        logger.exception("listas de evento: el cruce con HubSpot falló; se reintenta")
+        return
+    if marcados:
+        logger.info("listas de evento: %d asistente(s) cruzado(s) con HubSpot", marcados)
 
 
 def _seguimiento(reader=None) -> None:
