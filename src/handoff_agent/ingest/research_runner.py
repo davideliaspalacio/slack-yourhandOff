@@ -147,9 +147,12 @@ def _retry_or_fail(job: dict, uid: str, error: str) -> RunResult:
 
 
 def run_next_job(reader) -> RunResult | None:
-    if queue.finished_last_hour() >= queue.hourly_limit():
+    terminadas, tope = queue.finished_last_hour(), queue.hourly_limit()
+    if terminadas >= tope:
         return RunResult("limitado")
-    job = queue.claim_next()
+    # Las tareas de un evento (0042) dejan libre la última parte del tope de la hora:
+    # un lote de cientos no puede dejar sin sitio a quien escribe hoy.
+    job = queue.claim_next(incluir_evento=terminadas < tope - queue.reserva_evento())
     if job is None:
         return None
     uid = job["slack_user_id"]

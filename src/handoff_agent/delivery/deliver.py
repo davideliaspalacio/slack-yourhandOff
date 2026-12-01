@@ -33,6 +33,7 @@ BAND_NOTIFICATION_LABELS = {"alta": "High", "media": "Medium", "baja": "Low"}
 DIAS_MISMA_PERSONA = 7
 CLAVE_DIAS_MISMA_PERSONA = "tarjeta_dias_misma_persona"
 MOTIVO_MANUAL = "manual"
+MOTIVO_EVENTO = "evento"
 ORDEN_BANDAS = {"media": 1, "alta": 2}
 ACCION_REPETIDA = "tarjeta_repetida_omitida"
 ACCION_AL_REPORTE = "tarjeta_al_reporte_semanal"
@@ -160,6 +161,13 @@ def deliver_for(prospect_id: str, reader, reason: str | None = None) -> str | No
             {"motivo": f"{type(exc).__name__}: {exc}"},
             prospect_id=prospect_id,
         )
+        return None
+
+    if reason == MOTIVO_EVENTO:
+        # A esta persona se la investigó por estar en una lista de evento (0042), no
+        # por algo que hiciera hoy: su dossier se lee en la lista del panel. Publicar
+        # aquí serían cientos de tarjetas de golpe. Tampoco hay SMS: el runner solo lo
+        # manda cuando esto devuelve "alta".
         return None
 
     person = db.fetch_one("select * from prospects where id = %s", (prospect_id,))

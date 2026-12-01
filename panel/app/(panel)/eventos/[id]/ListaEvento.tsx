@@ -1,0 +1,271 @@
+"use client";
+
+import Link from "next/link";
+import { useMemo, useState, useTransition } from "react";
+import {
+  type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
+  motivos, plano,
+} from "@/lib/evento";
+import { empresaVisible, estadoLabel, hace } from "@/lib/format";
+import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
+import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
+
+type Filtro = "top" | "todos" | "pendientes" | "hablados" | "aparte";
+const FILTROS: [Filtro, string][] = [
+  ["top", `Top ${TOP}`], ["todos", "Everyone"], ["pendientes", "Not yet"], ["hablados", "Talked to"],
+  ["aparte", "Competitors & club"],
+];
+
+// La lista entera vive en el navegador: son unos cientos de personas y en un evento
+// la cobertura es mala, así que buscar y filtrar no puede depender de la red. Marcar y
+// apuntar se pintan al momento y se confirman después; si el servidor dice que no, se
+// deshace y se enseña el error.
+export function ListaEvento(
+  { listaId, asistentes, notas }: { listaId: string; asistentes: Asistente[]; notas: Nota[] },
+) {
+  const [busqueda, setBusqueda] = useState("");
+  const [filtro, setFiltro] = useState<Filtro>("top");
+  const [hablados, setHablados] = useState<Record<string, boolean>>({});
+  const [tipos, setTipos] = useState<Record<string, Tipo>>({});
+  const [nuevas, setNuevas] = useState<Nota[]>([]);
+  const [abierto, setAbierto] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [, startTransition] = useTransition();
+
+  // El puesto se cuenta solo entre quienes pueden ser clientes: un competidor o alguien
+  // del club no ocupa sitio en el Top, aunque su empresa contrate mucho. Llegan ya
+  // ordenados por puntos; quien se marca a mano aquí cambia de grupo al momento.
+  const indice = useMemo(() => {
+    const marcados = asistentes.map((original) => {
+      const tipo = tipos[original.slack_user_id] ?? original.tipo;
+      return tipo === original.tipo ? original : { ...original, tipo };
+    });
+    const puestos = new Map(
+      marcados.filter(enRanking).map((a, i) => [a.slack_user_id, i + 1] as const),
+    );
+    return marcados.map((a) => ({
+      a, puesto: puestos.get(a.slack_user_id) ?? null, texto: buscable(a),
+    }));
+  }, [asistentes, tipos]);
+  const notasDe = useMemo(() => {
+    const mapa = new Map<string, Nota[]>();
+    const vistas = new Set(notas.map((n) => n.id));
+    // Una nota recién apuntada sale ya; cuando el servidor la devuelve, no se repite.
+    const pendientes = nuevas.filter((n) => !vistas.has(n.id)
+      && !notas.some((s) => s.slack_user_id === n.slack_user_id && s.texto === n.texto));
+    for (const n of [...notas, ...pendientes]) {
+      mapa.set(n.slack_user_id, [...(mapa.get(n.slack_user_id) ?? []), n]);
+    }
+    return mapa;
+  }, [notas, nuevas]);
+
+  const hablado = (a: Asistente) => hablados[a.slack_user_id] ?? Boolean(a.hablado_at);
+  const terminos = plano(busqueda).split(/\s+/).filter(Boolean);
+  const visibles = indice.filter(({ a, puesto, texto }) => {
+    // Buscar manda sobre el filtro: quien teclea un nombre quiere a esa persona.
+    if (terminos.length) return terminos.every((t) => texto.includes(t));
+    if (filtro === "top") return puesto != null && puesto <= TOP;
+    if (filtro === "aparte") return a.tipo !== "prospecto";
+    if (filtro === "pendientes") return puesto != null && !hablado(a);
+    if (filtro === "hablados") return hablado(a);
+    return true;
+  });
+  const totalHablados = asistentes.filter(hablado).length;
+  const investigados = asistentes.filter((a) => a.dossier_version != null).length;
+
+  const marcar = (a: Asistente, valor: boolean) => {
+    setError(null);
+    setHablados((previo) => ({ ...previo, [a.slack_user_id]: valor }));
+    startTransition(async () => {
+      const resultado = await marcarHablado(listaId, a.slack_user_id, valor);
+      if (resultado.error) {
+        setHablados((previo) => ({ ...previo, [a.slack_user_id]: !valor }));
+        setError(`Couldn't save: ${resultado.error}`);
+      }
+    });
+  };
+
+  const cambiarTipo = (a: Asistente, tipo: Tipo) => {
+    setError(null);
+    const anterior = a.tipo;
+    setTipos((previo) => ({ ...previo, [a.slack_user_id]: tipo }));
+    startTransition(async () => {
+      const resultado = await marcarTipo(listaId, a.slack_user_id, tipo);
+      if (resultado.error) {
+        setTipos((previo) => ({ ...previo, [a.slack_user_id]: anterior }));
+        setError(`Couldn't save: ${resultado.error}`);
+      }
+    });
+  };
+
+  const apuntar = (a: Asistente, texto: string, limpiar: () => void) => {
+    const limpio = texto.trim();
+    if (!limpio) return;
+    setError(null);
+    const provisional: Nota = {
+      id: `local-${a.slack_user_id}-${nuevas.length}`, slack_user_id: a.slack_user_id, texto: limpio,
+      autor: null, created_at: new Date().toISOString(),
+    };
+    setNuevas((previo) => [...previo, provisional]);
+    setHablados((previo) => ({ ...previo, [a.slack_user_id]: true }));
+    limpiar();
+    startTransition(async () => {
+      const resultado = await agregarNota(listaId, a.slack_user_id, limpio);
+      if (resultado.error) {
+        setNuevas((previo) => previo.filter((n) => n.id !== provisional.id));
+        setError(`Couldn't save the note: ${resultado.error}. Your text: "${limpio}"`);
+      }
+    });
+  };
+
+  return (
+    <div className="evento">
+      <p className="muted">
+        {asistentes.length} people · {investigados} researched · {totalHablados} talked to
+      </p>
+      <input
+        type="search" className="buscar" placeholder="Search by name or company"
+        value={busqueda} onChange={(e) => setBusqueda(e.target.value)}
+        autoComplete="off" autoCorrect="off" spellCheck={false} aria-label="Search people"
+      />
+      <div className="filters scroll">
+        {FILTROS.map(([valor, texto]) => (
+          <button key={valor} type="button"
+            className={!terminos.length && filtro === valor ? "on" : ""}
+            onClick={() => { setFiltro(valor); setBusqueda(""); }}>
+            {texto}
+          </button>
+        ))}
+      </div>
+      {error && <p className="notice error" role="alert">{error}</p>}
+
+      <div className="cards">
+        {visibles.map(({ a, puesto }) => (
+          <Persona
+            key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
+            notas={notasDe.get(a.slack_user_id) ?? []}
+            abierto={abierto === a.slack_user_id}
+            alAbrir={() => setAbierto(abierto === a.slack_user_id ? null : a.slack_user_id)}
+            alMarcar={(valor) => marcar(a, valor)}
+            alCambiarTipo={(tipo) => cambiarTipo(a, tipo)}
+            alApuntar={(texto, limpiar) => apuntar(a, texto, limpiar)}
+          />
+        ))}
+        {visibles.length === 0 && (
+          <p className="card muted">
+            {terminos.length ? "No one matches that search." : "No one here yet."}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Persona({
+  a, puesto, hablado, notas, abierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
+}: {
+  a: Asistente; puesto: number | null; hablado: boolean; notas: Nota[]; abierto: boolean;
+  alAbrir: () => void; alMarcar: (valor: boolean) => void;
+  alCambiarTipo: (tipo: Tipo) => void;
+  alApuntar: (texto: string, limpiar: () => void) => void;
+}) {
+  const [texto, setTexto] = useState("");
+  const empresa = empresaVisible(a.empresa);
+  const cargo = a.cargo || a.cargo_slack;
+  const perfil = perfilLinkedin(a.persona_fuente, a.enlaces_equipo);
+  const linkedin = perfil ?? busquedaLinkedin(a.nombre, empresa);
+  const razones = motivos(a);
+  const pendiente = estadoResearch(a);
+
+  return (
+    <div className={`card person${hablado ? " hablado" : ""}`}>
+      <button type="button" className="resumen" onClick={alAbrir} aria-expanded={abierto}>
+        <span className="head">
+          <span className="name">
+            {puesto != null && <span className="muted puesto">{puesto}. </span>}
+            {a.nombre ?? a.slack_user_id}
+          </span>
+          {hablado
+            ? <span className="pill contactado">Talked</span>
+            : a.tipo !== "prospecto"
+              ? <span className="pill aparte">{TIPO_LABELS[a.tipo]}</span>
+            : a.encaje != null
+              ? <span className={`pill fit-${a.encaje}`}>Fit {a.encaje}/3</span>
+              : <span className="pill">No dossier</span>}
+        </span>
+        <span className="muted">
+          {[cargo, empresa].filter(Boolean).join(" · ") || "—"}
+        </span>
+        {a.tipo === "prospecto" && razones.map((r) => <span key={r} className="razon">{r}</span>)}
+        {a.estado === "cliente" && <span className="razon">Already a client</span>}
+        {a.estado === "descartado" && <span className="muted">Discarded in the panel</span>}
+        {notas.length > 0 && !abierto && (
+          <span className="muted">📝 {notas[notas.length - 1].texto}</span>
+        )}
+      </button>
+
+      {abierto && (
+        <div className="detalle">
+          {a.senal_cita && (
+            <blockquote>
+              “{a.senal_cita}” <span className="muted">— in the club, {hace(a.senal_at)}</span>
+            </blockquote>
+          )}
+          {a.resumen && <p>{a.resumen}</p>}
+          {a.razon && <p className="muted">Fit: {a.razon}</p>}
+          <p className="muted">
+            {[a.sector, a.ubicacion, a.empleados_aprox ? `~${a.empleados_aprox} people` : null,
+              a.estado ? estadoLabel(a.estado) : null].filter(Boolean).join(" · ")}
+            {pendiente && <> {pendiente}.</>}
+          </p>
+          <p className="enlaces">
+            {linkedin && (
+              <a href={linkedin} target="_blank" rel="noreferrer">
+                {perfil ? "LinkedIn profile" : "Find on LinkedIn"}
+              </a>
+            )}
+            {a.prospect_id && <Link href={`/personas/${a.prospect_id}`}>Full dossier</Link>}
+          </p>
+
+          {notas.length > 0 && (
+            <ul className="notas">
+              {notas.map((n) => (
+                <li key={n.id}>
+                  {n.texto} <span className="muted">— {hace(n.created_at)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <textarea
+            value={texto} onChange={(e) => setTexto(e.target.value)} rows={3} maxLength={4000}
+            placeholder="Note (tap the mic on your keyboard to dictate)"
+            aria-label={`Note about ${a.nombre ?? "this person"}`}
+          />
+          <div className="actions">
+            <button type="button" className="primary" disabled={!texto.trim()}
+              onClick={() => alApuntar(texto, () => setTexto(""))}>
+              Save note
+            </button>
+            <button type="button" onClick={() => alMarcar(!hablado)}>
+              {hablado ? "Undo talked" : "Mark as talked"}
+            </button>
+          </div>
+          <p className="muted tipo">
+            {a.tipo === "prospecto"
+              ? <>Not a prospect?{" "}
+                <button type="button" className="link" onClick={() => alCambiarTipo("competidor")}>
+                  Mark as competitor
+                </button>{" · "}
+                <button type="button" className="link" onClick={() => alCambiarTipo("club")}>
+                  Mark as club staff
+                </button></>
+              : <>{TIPO_LABELS[a.tipo]}: left out of the ranking.{" "}
+                <button type="button" className="link" onClick={() => alCambiarTipo("prospecto")}>
+                  This is a prospect
+                </button></>}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}

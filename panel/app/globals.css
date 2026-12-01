@@ -101,3 +101,29 @@ details > summary { cursor: pointer; }
 /* Conversaciones directas (dm_rastro, 0027): solo el cuándo, nunca el texto. */
 .pill.awaiting { border-color: var(--alta); color: var(--alta); font-weight: 600; }
 .card.conversation { margin-bottom: 16px; }
+/* Events (0042): la lista de un evento, pensada para usarse de pie con el teléfono. */
+.filters button { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+                  background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.filters button.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.evento .buscar { width: 100%; font-size: 16px; padding: 12px 14px; margin-bottom: 10px; }
+.evento .card.person { padding: 0; }
+.evento .card.person.hablado { opacity: .75; }
+.evento .resumen { display: grid; gap: 4px; width: 100%; padding: 14px 16px; text-align: left;
+                   background: transparent; border: 0; color: inherit; font: inherit; cursor: pointer;
+                   min-height: 64px; }
+.evento .resumen .head { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
+.evento .puesto { font-weight: 400; }
+.evento .pill.aparte { opacity: .7; }
+.evento button.link { border: 0; background: transparent; padding: 0; min-height: 0; font: inherit;
+                      color: var(--accent); cursor: pointer; }
+.evento .razon { color: var(--media); font-weight: 600; }
+.evento .detalle { display: grid; gap: 8px; padding: 0 16px 16px; }
+.evento .detalle p { margin: 0; }
+.evento .detalle blockquote { margin: 0; padding-left: 12px; border-left: 3px solid var(--line);
+                              overflow-wrap: anywhere; }
+.evento .enlaces { display: flex; gap: 16px; flex-wrap: wrap; }
+.evento .notas { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.evento textarea { width: 100%; font: inherit; font-size: 16px; padding: 10px 12px; }
+@media (max-width: 700px) {
+  .filters.scroll button { flex: none; white-space: nowrap; padding: 8px 14px; }
+}

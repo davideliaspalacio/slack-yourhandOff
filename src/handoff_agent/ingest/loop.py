@@ -41,7 +41,7 @@ from ..delivery import (
 from ..research.worker import SYSTEM_STOPS
 from ..signals import alertas, eventos, miembros
 from ..slack_client import SlackAuthFailed
-from . import descubrimiento, dm_texto, dms, queue
+from . import descubrimiento, dm_texto, dms, lista_evento, queue
 from .research_runner import run_next_job
 from .resolver import resolve_pending
 from .watcher import watch_tick
@@ -286,6 +286,30 @@ def _novedades() -> None:
         logger.info("novedades: %d anunciada(s) en el canal", anunciadas)
 
 
+def _listas_evento(reader) -> None:
+    """Las listas de evento (0042): el padrón de su canal, los perfiles y la cola de
+    research de quien falta. Solo lee de Slack y no publica nada. Protegido como el
+    resto: si falla, se reintenta en la vuelta siguiente."""
+    try:
+        resultado = lista_evento.sincronizar(reader)
+    except SlackAuthFailed as exc:
+        _credencial_caducada(exc)
+        return
+    except Exception:
+        logger.exception("listas de evento fallidas; se reintenta en la vuelta siguiente")
+        return
+    if resultado.nuevos or resultado.perfiles or resultado.encolados:
+        logger.info(
+            "listas de evento: %d asistente(s) nuevo(s), %d perfil(es) leído(s), "
+            "%d research encolado(s)",
+            resultado.nuevos,
+            resultado.perfiles,
+            resultado.encolados,
+        )
+    for error in resultado.errores:
+        logger.warning("listas de evento: %s", error)
+
+
 def _seguimiento(reader=None) -> None:
     """El resumen diario de las conversaciones que se enfrían. `publicar_resumen`
     ya gestiona por dentro los frenos y no lanza; esta guarda es la segunda
@@ -459,6 +483,7 @@ def run_loop(
             _senales(reader)
             _eventos_canal(reader)
             _miembros_nuevos(reader)
+            _listas_evento(reader)
             if clock() >= next_hubspot:
                 next_hubspot = clock() + MINUTOS_ENTRE_PASADAS_HUBSPOT * 60
                 _hubspot()

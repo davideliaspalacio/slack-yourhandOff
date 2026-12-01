@@ -257,7 +257,7 @@ def test_a_stolen_job_is_reported_as_descartado_not_hecho(conn, reader, monkeypa
 
     real_claim_next = queue.claim_next
 
-    def steal_after_claiming():
+    def steal_after_claiming(**_):
         claimed = real_claim_next()
         if claimed is not None:
             db.execute(
@@ -399,7 +399,7 @@ def test_a_stolen_job_that_would_have_retried_is_reported_as_descartado(conn, re
 
     real_claim_next = queue.claim_next
 
-    def steal_after_claiming():
+    def steal_after_claiming(**_):
         claimed = real_claim_next()
         if claimed is not None:
             db.execute(

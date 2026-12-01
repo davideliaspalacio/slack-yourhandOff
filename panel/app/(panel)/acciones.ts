@@ -633,3 +633,72 @@ export async function guardarSaludoSugeridoActivo(formData: FormData) {
     .eq("key", "saludo_sugerido_activo");
   revalidatePath("/ajustes");
 }
+
+// --- Events (0042): la gente de un canal, para buscarla en persona ---
+
+export type CrearListaState = { error?: string; canal?: string; nombre?: string };
+
+// New list: panel_lista_crear valida el canal y el nombre; el worker lee el padrón en
+// su siguiente pasada. Con el id que devuelve se abre la lista.
+export async function crearLista(
+  _previo: CrearListaState,
+  formData: FormData,
+): Promise<CrearListaState> {
+  const canal = String(formData.get("canal") ?? "");
+  const nombre = String(formData.get("nombre") ?? "");
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("panel_lista_crear", {
+    p_canal: canal,
+    p_nombre: nombre,
+  });
+  if (error) return { error: error.message, canal, nombre };
+  revalidatePath("/eventos");
+  redirect(`/eventos/${data as string}`);
+}
+
+export type AccionListaState = { error?: string };
+
+// Talked / Undo. Se llama desde un componente de cliente, que ya pintó el cambio.
+export async function marcarHablado(
+  lista: string, usuario: string, hablado: boolean,
+): Promise<AccionListaState> {
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("panel_lista_hablado", {
+    p_lista: lista,
+    p_usuario: usuario,
+    p_hablado: hablado,
+  });
+  if (error) return { error: error.message };
+  revalidatePath(`/eventos/${lista}`);
+  return {};
+}
+
+// Mark as competitor / club staff / prospect. null vuelve a lo que deduce la vista.
+export async function marcarTipo(
+  lista: string, usuario: string, marca: string | null,
+): Promise<AccionListaState> {
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("panel_lista_marca", {
+    p_lista: lista,
+    p_usuario: usuario,
+    p_marca: marca,
+  });
+  if (error) return { error: error.message };
+  revalidatePath(`/eventos/${lista}`);
+  return {};
+}
+
+// Save note. La nota marca además a la persona como "talked to" (lo hace la función).
+export async function agregarNota(
+  lista: string, usuario: string, texto: string,
+): Promise<AccionListaState> {
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("panel_lista_nota", {
+    p_lista: lista,
+    p_usuario: usuario,
+    p_texto: texto,
+  });
+  if (error) return { error: error.message };
+  revalidatePath(`/eventos/${lista}`);
+  return {};
+}

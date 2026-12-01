@@ -258,6 +258,35 @@ NOVEDADES: tuple[Novedad, ...] = (
             ),
         ),
     ),
+    Novedad(
+        id="2026-12-01-listas-evento",
+        titulo="Events: who to look for at the Cap Cana retreat",
+        lineas=(
+            (
+                'The panel has a new "Events" screen. It takes everyone in a Slack channel '
+                "(the Cap Cana retreat channel is already set up), researches them and "
+                "ranks them, so you know who to look for in person."
+            ),
+            (
+                '"Top 20" shows the best prospects first: people who asked for help in the '
+                "club, companies that are hiring, and the fit from their dossier."
+            ),
+            (
+                "It is made for your phone: search a name, tap the person, mark them as "
+                "talked to and leave a note. You can dictate the note with the mic on "
+                "your keyboard."
+            ),
+            (
+                "Competitors (staffing and outsourcing companies) and Founders Club staff "
+                "are kept out of the ranking. The agent guesses this from their company, "
+                "so you can correct it on each person."
+            ),
+            (
+                "Researching the people on a list runs in the background and sends no "
+                "alerts to this channel."
+            ),
+        ),
+    ),
 )
 
 

@@ -31,7 +31,12 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
 # 'radar' (0013): el decisor de una vacante del radar de cuentas objetivo.
-REASONS = ("mensaje", "miembro_nuevo", "manual", "radar")
+# 'evento' (0042): alguien de una lista de evento (ingest/lista_evento.py). Va detrás
+# de las demás en la cola y no publica tarjeta.
+REASONS = ("mensaje", "miembro_nuevo", "manual", "radar", "evento")
+MOTIVO_EVENTO = "evento"
+# Del tope por hora, lo que se reserva para las tareas que no son de un evento.
+DEFAULT_RESERVA_EVENTO = 5
 # Las personas que entran por el radar no están en Slack: su id es el de
 # LinkedIn con este prefijo (spec del radar, §4).
 PREFIJO_LINKEDIN = "li:"
@@ -89,7 +94,33 @@ def enqueue_miembro_nuevo(slack_user_id: str) -> bool:
     return inserted == 1
 
 
-def claim_next() -> dict | None:
+def enqueue_evento(slack_user_id: str) -> bool:
+    """Encola el research de alguien de una lista de evento, una sola vez.
+
+    No se encola a quien ya tiene dossier (la lista enseña el que hay) ni a quien ya
+    tuvo una tarea `evento`, terminara como terminara: la sincronización corre cada
+    poco y no puede pagar dos veces a la misma persona."""
+    inserted = db.execute(
+        """
+        insert into research_jobs (slack_user_id, reason)
+        select %(uid)s, 'evento'
+         where not exists (
+                   select 1 from research_jobs
+                    where slack_user_id = %(uid)s and reason = 'evento')
+           and not exists (
+                   select 1 from prospects p join dossiers d on d.prospect_id = p.id
+                    where p.slack_user_id = %(uid)s)
+        on conflict (slack_user_id) where status in ('pendiente', 'en_curso') do nothing
+        """,
+        {"uid": slack_user_id},
+    )
+    return inserted == 1
+
+
+def claim_next(incluir_evento: bool = True) -> dict | None:
+    """La siguiente tarea reclamable. Las de un evento (0042) van siempre detrás de las
+    demás: son un lote de cientos y no pueden retrasar a quien escribió hoy. Con
+    `incluir_evento=False` ni se miran (ver `reserva_evento`)."""
     return db.fetch_one(
         """
         update research_jobs
@@ -97,12 +128,14 @@ def claim_next() -> dict | None:
         where id = (
             select id from research_jobs
             where status = 'pendiente' and (not_before is null or not_before <= now())
-            order by created_at
+              and (%s or reason <> 'evento')
+            order by (reason = 'evento'), created_at
             for update skip locked
             limit 1
         )
         returning *
-        """
+        """,
+        (incluir_evento,),
     )
 
 
@@ -245,6 +278,19 @@ def hourly_limit() -> int:
         return value
     logger.warning("hourly_limit: valor de config inválido: %r", value)
     return DEFAULT_HOURLY_LIMIT
+
+
+def reserva_evento() -> int:
+    """Cuántas tareas por hora del tope se guardan para lo que no es un evento. Misma
+    desconfianza que `hourly_limit` con el valor de config."""
+    row = db.fetch_one("select value from config where key = 'research_reserva_evento'")
+    if row is None:
+        return DEFAULT_RESERVA_EVENTO
+    value = row["value"]
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    logger.warning("reserva_evento: valor de config inválido: %r", value)
+    return DEFAULT_RESERVA_EVENTO
 
 
 def message_wait_seconds() -> int:

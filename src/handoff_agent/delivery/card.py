@@ -57,6 +57,8 @@ REASON_LABELS = {
     "miembro_nuevo": "🆕 new member — they just joined",
     "radar": "🎯 decision-maker at a target account (radar)",
     "manual": "🙋 requested by the team",
+    # No llega a pintarse: una tarea de evento no publica tarjeta (deliver.py).
+    "evento": "📋 on an event list",
 }
 
 # `empresa_no_confirmada` (ver research/worker.py, a partir de

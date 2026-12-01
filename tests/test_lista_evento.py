@@ -1,0 +1,373 @@
+"""Las listas de evento (0042): el padrón de un canal, investigado sin hacer ruido."""
+
+import json
+
+import psycopg
+import pytest
+
+from handoff_agent import db
+from handoff_agent.delivery import deliver
+from handoff_agent.ingest import lista_evento, queue
+from handoff_agent.ingest import research_runner as runner
+from handoff_agent.slack_client import SlackAuthFailed
+from handoff_agent.tools import prospects
+from tests.slack_fakes import FakeReader
+from tests.test_card import DOSSIER
+from tests.test_panel_rls import ALLOWED, STRANGER, as_user
+from tests.test_research_runner import stub_research
+
+CANAL = "C0RETIRO"
+
+
+@pytest.fixture
+def lista(conn):
+    return db.fetch_one(
+        "insert into listas_evento (nombre, slack_channel_id) values ('Cap Cana', %s) returning id",
+        (CANAL,),
+    )["id"]
+
+
+@pytest.fixture
+def reader():
+    fake = FakeReader(owner="UOWNER")
+    fake.channel_members[CANAL] = {"UADA", "UBEN", "UBOT", "UOWNER"}
+    fake.add_profile("UADA", "Ada Ruiz", title="CEO @ Acme")
+    fake.add_profile("UBEN", "Ben Soto", title="Founder, Beta")
+    fake.add_profile("UBOT", "Bot", is_bot=True)
+    fake.add_profile("UOWNER", "Anthony")
+    return fake
+
+
+def con_dossier(uid, nombre, puntuacion=3, vacantes=None, deslocalizables=()):
+    persona = prospects.upsert_prospect(uid, full_name=nombre)
+    contenido = {
+        **DOSSIER,
+        "encaje_handoff": {"puntuacion": puntuacion, "evidencia": "equipo_relevante", "razon": "r"},
+        "contratacion": {
+            "vacantes_abiertas": vacantes,
+            "roles": [],
+            "roles_deslocalizables": list(deslocalizables),
+            "fuentes": [],
+        },
+    }
+    prospects.save_dossier(
+        persona["id"], contenido, [{"url": "https://acme.com", "kind": "home", "title": "Acme"}]
+    )
+    return persona
+
+
+def asistentes():
+    filas = db.fetch_all("select * from lista_asistentes order by slack_user_id")
+    return {f["slack_user_id"]: f for f in filas}
+
+
+def trabajos():
+    return db.fetch_all("select slack_user_id, reason, status from research_jobs order by 1")
+
+
+# --- la sincronización ---
+
+
+def test_without_lists_nothing_is_read(conn, reader):
+    resultado = lista_evento.sincronizar(reader)
+    assert resultado.listas == 0
+    assert reader.member_calls == []
+
+
+def test_the_roster_becomes_the_list_with_names_and_titles(lista, reader):
+    resultado = lista_evento.sincronizar(reader)
+    assert (resultado.nuevos, resultado.perfiles) == (4, 4)
+    filas = asistentes()
+    assert (filas["UADA"]["nombre"], filas["UADA"]["cargo"]) == ("Ada Ruiz", "CEO @ Acme")
+    assert filas["UADA"]["excluido"] is False
+
+
+def test_bots_and_the_reader_account_are_kept_out(lista, reader):
+    lista_evento.sincronizar(reader)
+    filas = asistentes()
+    assert filas["UBOT"]["excluido"] is True
+    assert filas["UOWNER"]["excluido"] is True
+    visibles = db.fetch_all("select slack_user_id from lista_asistentes_vista order by 1")
+    assert [f["slack_user_id"] for f in visibles] == ["UADA", "UBEN"]
+
+
+def test_only_people_without_a_dossier_are_queued_and_only_once(lista, reader):
+    con_dossier("UADA", "Ada Ruiz")
+    assert lista_evento.sincronizar(reader).encolados == 1
+    assert trabajos() == [{"slack_user_id": "UBEN", "reason": "evento", "status": "pendiente"}]
+    # Termina (aunque sea sin dossier) y la pasada siguiente no la vuelve a pagar.
+    db.execute("update research_jobs set status = 'fallido'")
+    assert lista_evento.sincronizar(reader).encolados == 0
+    assert len(trabajos()) == 1
+
+
+def test_someone_already_in_the_queue_is_not_queued_twice(lista, reader):
+    queue.enqueue("UBEN", "mensaje")
+    lista_evento.sincronizar(reader)
+    assert [t for t in trabajos() if t["slack_user_id"] == "UBEN"] == [
+        {"slack_user_id": "UBEN", "reason": "mensaje", "status": "pendiente"}
+    ]
+
+
+def test_the_roster_is_not_read_again_before_its_time(lista, reader):
+    lista_evento.sincronizar(reader)
+    lista_evento.sincronizar(reader)
+    assert reader.member_calls == [CANAL]
+
+
+def test_someone_who_leaves_drops_off_but_keeps_their_notes(lista, reader):
+    lista_evento.sincronizar(reader)
+    db.execute(
+        "insert into lista_notas (lista_id, slack_user_id, texto) values (%s, 'UBEN', 'hiring')",
+        (lista,),
+    )
+    reader.channel_members[CANAL].discard("UBEN")
+    db.execute("update listas_evento set sincronizada_at = now() - interval '1 hour'")
+    lista_evento.sincronizar(reader)
+    assert asistentes()["UBEN"]["en_canal"] is False
+    assert db.fetch_one("select count(*) as n from lista_notas")["n"] == 1
+    assert db.fetch_all("select slack_user_id from lista_asistentes_vista") == [
+        {"slack_user_id": "UADA"}
+    ]
+
+
+def test_an_empty_roster_does_not_empty_the_list(lista, reader):
+    lista_evento.sincronizar(reader)
+    reader.channel_members[CANAL] = set()
+    db.execute("update listas_evento set sincronizada_at = now() - interval '1 hour'")
+    resultado = lista_evento.sincronizar(reader)
+    assert resultado.errores
+    assert all(f["en_canal"] for f in asistentes().values())
+    assert db.fetch_one("select error from listas_evento")["error"]
+
+
+def test_profiles_are_read_in_batches(lista, reader, monkeypatch):
+    monkeypatch.setattr(lista_evento, "MAX_PERFILES_POR_PASADA", 1)
+    assert lista_evento.sincronizar(reader).perfiles == 1
+    assert lista_evento.sincronizar(reader).perfiles == 1
+
+
+def test_an_expired_credential_propagates(lista, reader):
+    reader.auth_error = SlackAuthFailed("invalid_auth")
+    with pytest.raises(SlackAuthFailed):
+        lista_evento.sincronizar(reader)
+
+
+# --- la cola y la entrega ---
+
+
+def test_event_jobs_wait_behind_everything_else(conn):
+    queue.enqueue_evento("UEVENTO")
+    queue.enqueue("UMSG", "mensaje")
+    assert queue.claim_next()["slack_user_id"] == "UMSG"
+    assert queue.claim_next(incluir_evento=False) is None
+    assert queue.claim_next()["slack_user_id"] == "UEVENTO"
+
+
+def test_event_jobs_leave_room_in_the_hourly_limit(conn, monkeypatch):
+    reader = FakeReader()
+    reader.add_profile("UEVENTO", "Eva")
+    reader.add_profile("UMSG", "Max")
+    stub_research(monkeypatch)
+    monkeypatch.setattr(queue, "hourly_limit", lambda: 10)
+    monkeypatch.setattr(queue, "reserva_evento", lambda: 5)
+    monkeypatch.setattr(queue, "finished_last_hour", lambda: 5)
+    queue.enqueue_evento("UEVENTO")
+    assert runner.run_next_job(reader) is None
+    queue.enqueue("UMSG", "mensaje")
+    assert runner.run_next_job(reader).slack_user_id == "UMSG"
+
+
+def test_an_event_research_never_posts_a_card(conn, monkeypatch):
+    def nunca(*args, **kwargs):
+        raise AssertionError("no debe publicar")
+
+    monkeypatch.setattr(deliver.slack_writer, "post_card", nunca)
+    persona = con_dossier("UADA", "Ada Ruiz", puntuacion=3)
+    assert deliver.deliver_for(persona["id"], FakeReader(), reason="evento") is None
+    assert db.fetch_one("select count(*) as n from deliveries")["n"] == 0
+
+
+# --- la vista y lo que el panel puede hacer ---
+
+
+def test_the_score_puts_the_people_to_look_for_first(lista, reader):
+    ada = con_dossier("UADA", "Ada Ruiz", puntuacion=1)
+    con_dossier("UBEN", "Ben Soto", puntuacion=3, vacantes=2, deslocalizables=["SDR"])
+    db.execute(
+        "insert into message_signals (prospect_id, channel_id, ts, detectada, tipo, cita, confianza) "
+        "values (%s, 'C1', '1.1', true, 'ventas', 'hiring sales', 'alta')",
+        (ada["id"],),
+    )
+    lista_evento.sincronizar(reader)
+    filas = db.fetch_all(
+        "select slack_user_id, puntos, encaje, senal_cita, vacantes_abiertas "
+        "from lista_asistentes_vista order by puntos desc"
+    )
+    assert [(f["slack_user_id"], f["puntos"]) for f in filas] == [("UBEN", 60), ("UADA", 50)]
+    assert filas[1]["senal_cita"] == "hiring sales"
+
+
+def test_a_discarded_person_drops_to_the_bottom(lista, reader):
+    con_dossier("UADA", "Ada Ruiz", puntuacion=3, vacantes=2)
+    db.execute("update prospects set state = 'descartado' where slack_user_id = 'UADA'")
+    lista_evento.sincronizar(reader)
+    fila = db.fetch_one("select puntos from lista_asistentes_vista where slack_user_id = 'UADA'")
+    assert fila["puntos"] == 0
+
+
+def con_empresa(uid, nombre, empresa, sector="", descripcion=""):
+    persona = con_dossier(uid, nombre, puntuacion=3, vacantes=5)
+    db.execute("update prospects set company_name = %s where id = %s", (empresa, persona["id"]))
+    db.execute(
+        "update dossiers set content = jsonb_set(content, '{empresa}', %s::jsonb) "
+        "where prospect_id = %s",
+        (json.dumps({"sector": sector, "descripcion": descripcion}), persona["id"]),
+    )
+
+
+def tipo_y_puntos(uid):
+    fila = db.fetch_one(
+        "select tipo, puntos from lista_asistentes_vista where slack_user_id = %s", (uid,)
+    )
+    return fila["tipo"], fila["puntos"]
+
+
+@pytest.mark.parametrize(
+    ("empresa", "sector", "descripcion", "tipo"),
+    [
+        ("The Founders Club", "Private network", "", "club"),
+        ("Founders Club", "", "", "club"),
+        ("Resorsi", "staffing / talent acquisition", "", "competidor"),
+        ("TalentPop", "Customer Service Management / Outsourcing", "", "competidor"),
+        ("Structure 2 Scale", "", "sourcing and supporting remote Filipino talent", "competidor"),
+        (
+            "AquiferCFO",
+            "Outsourced CFO / Accounting",
+            "an outsourced finance department",
+            "prospecto",
+        ),
+        ("Acme", "E-commerce", "Sells shoes. Founders Club member.", "prospecto"),
+    ],
+)
+def test_club_staff_and_competitors_are_told_apart(
+    lista, reader, empresa, sector, descripcion, tipo
+):
+    con_empresa("UADA", "Ada Ruiz", empresa, sector, descripcion)
+    lista_evento.sincronizar(reader)
+    assert tipo_y_puntos("UADA") == (tipo, 50 if tipo == "prospecto" else 0)
+
+
+def test_a_manual_mark_beats_the_guess(panel):
+    con_empresa("UADA", "Ada Ruiz", "Resorsi", "staffing")
+    assert tipo_y_puntos("UADA")[0] == "competidor"
+    as_user(ALLOWED, "select panel_lista_marca(%s, 'UADA', 'prospecto')", (panel,))
+    assert tipo_y_puntos("UADA") == ("prospecto", 50)
+    as_user(ALLOWED, "select panel_lista_marca(%s, 'UADA', null)", (panel,))
+    assert tipo_y_puntos("UADA")[0] == "competidor"
+    with pytest.raises(psycopg.errors.RaiseException):
+        as_user(ALLOWED, "select panel_lista_marca(%s, 'UADA', 'amigo')", (panel,))
+    with pytest.raises(psycopg.errors.RaiseException):
+        as_user(STRANGER, "select panel_lista_marca(%s, 'UADA', 'club')", (panel,))
+
+
+def test_a_malformed_dossier_does_not_break_the_list(lista, reader):
+    persona = prospects.upsert_prospect("UADA", full_name="Ada Ruiz")
+    db.execute(
+        "insert into dossiers (prospect_id, version, content, sources) values (%s, 1, %s, '[]')",
+        (
+            persona["id"],
+            json.dumps(
+                {
+                    "encaje_handoff": {"puntuacion": "alto"},
+                    "contratacion": {"vacantes_abiertas": "muchas", "roles_deslocalizables": "x"},
+                }
+            ),
+        ),
+    )
+    lista_evento.sincronizar(reader)
+    fila = db.fetch_one("select puntos from lista_asistentes_vista where slack_user_id = 'UADA'")
+    assert fila["puntos"] == 0
+
+
+@pytest.fixture
+def panel(lista, reader):
+    db.execute("insert into panel_users (email) values (%s)", (ALLOWED,))
+    lista_evento.sincronizar(reader)
+    return lista
+
+
+def test_the_panel_reads_the_list_and_a_stranger_does_not(panel):
+    assert len(as_user(ALLOWED, "select * from lista_asistentes_vista")) == 2
+    assert as_user(STRANGER, "select * from lista_asistentes_vista") == []
+    assert as_user(STRANGER, "select * from listas_evento") == []
+    assert as_user(None, "select * from lista_notas") == []
+
+
+def test_the_panel_cannot_write_the_tables_directly(panel):
+    for sql in (
+        "update lista_asistentes set hablado_at = now()",
+        (
+            "insert into lista_notas (lista_id, slack_user_id, texto) "
+            "select id, 'UADA', 'x' from listas_evento"
+        ),
+        "delete from listas_evento",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            as_user(ALLOWED, sql)
+
+
+def test_marking_and_unmarking_someone_as_talked_to(panel):
+    as_user(ALLOWED, "select panel_lista_hablado(%s, 'UADA', true)", (panel,))
+    fila = asistentes()["UADA"]
+    assert fila["hablado_at"] is not None and fila["hablado_por"] == ALLOWED
+    as_user(ALLOWED, "select panel_lista_hablado(%s, 'UADA', false)", (panel,))
+    assert asistentes()["UADA"]["hablado_at"] is None
+
+
+def test_a_note_is_kept_and_marks_the_person_as_talked_to(panel):
+    as_user(
+        ALLOWED, "select panel_lista_nota(%s, 'UADA', '  hiring a marketer in January ')", (panel,)
+    )
+    as_user(ALLOWED, "select panel_lista_nota(%s, 'UADA', 'follow up after the retreat')", (panel,))
+    notas = db.fetch_all("select texto, autor from lista_notas order by created_at")
+    assert [n["texto"] for n in notas] == [
+        "hiring a marketer in January",
+        "follow up after the retreat",
+    ]
+    assert notas[0]["autor"] == ALLOWED
+    assert asistentes()["UADA"]["hablado_at"] is not None
+    fila = db.fetch_one("select notas from lista_asistentes_vista where slack_user_id = 'UADA'")
+    assert fila["notas"] == 2
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select panel_lista_nota(%s, 'UADA', '   ')",
+        "select panel_lista_nota(%s, 'UNADIE', 'x')",
+        "select panel_lista_hablado(%s, 'UNADIE', true)",
+    ],
+)
+def test_bad_input_is_refused(panel, sql):
+    with pytest.raises(psycopg.errors.RaiseException):
+        as_user(ALLOWED, sql, (panel,))
+
+
+def test_a_stranger_cannot_use_the_functions(panel):
+    for sql, params in (
+        ("select panel_lista_nota(%s, 'UADA', 'x')", (panel,)),
+        ("select panel_lista_hablado(%s, 'UADA', true)", (panel,)),
+        ("select panel_lista_crear('C0OTRO1', 'Otra')", ()),
+    ):
+        with pytest.raises(psycopg.errors.RaiseException):
+            as_user(STRANGER, sql, params)
+
+
+def test_the_panel_creates_a_list_from_a_channel(panel):
+    creada = as_user(ALLOWED, "select panel_lista_crear(' c0otro1 ', ' Summit ')")[0]
+    fila = db.fetch_one("select * from listas_evento where slack_channel_id = 'C0OTRO1'")
+    assert fila["nombre"] == "Summit" and fila["creada_por"] == ALLOWED
+    assert str(fila["id"]) == str(next(iter(creada.values())))
+    with pytest.raises(psycopg.errors.RaiseException):
+        as_user(ALLOWED, "select panel_lista_crear('nope', 'x')")
