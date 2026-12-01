@@ -36,6 +36,7 @@ MINUTOS_ENTRE_PADRONES = 30
 # comparte el límite con todo lo demás que lee.
 MAX_PERFILES_POR_PASADA = 20
 MAX_ERROR = 300
+MAX_FOTO = 500
 
 
 @dataclass
@@ -72,12 +73,21 @@ def _padron(lista: dict, reader, resultado: Resultado) -> None:
     )
 
 
+def _foto(url: str | None) -> str | None:
+    """La dirección de la foto, si es una dirección https normal. Lo que no lo sea se
+    queda fuera: acaba en un `src` del panel, que la vuelve a validar por su cuenta."""
+    url = (url or "").strip()
+    if not url.startswith("https://") or len(url) > MAX_FOTO or any(c.isspace() for c in url):
+        return None
+    return url
+
+
 def _perfiles(reader, resultado: Resultado) -> None:
     pendientes = db.fetch_all(
         """
         select a.lista_id, a.slack_user_id
           from lista_asistentes a join listas_evento l on l.id = a.lista_id
-         where l.activa and a.en_canal and a.excluido is null
+         where l.activa and a.en_canal and (a.excluido is null or a.perfil_at is null)
          order by a.added_at, a.slack_user_id
          limit %s
         """,
@@ -91,7 +101,7 @@ def _perfiles(reader, resultado: Resultado) -> None:
         try:
             perfil = reader.user_profile(uid)
         except SlackUserNotFound:
-            nombre, cargo, excluido = None, None, True
+            nombre, cargo, foto, excluido = None, None, None, True
         except SlackUnavailable as exc:
             # Slack limita o falla: lo que queda se lee en la pasada siguiente.
             resultado.errores.append(f"perfil {uid}: {exc}")
@@ -99,11 +109,12 @@ def _perfiles(reader, resultado: Resultado) -> None:
         else:
             nombre = (perfil.real_name or "").strip()[:200] or None
             cargo = (perfil.title or "").strip()[:200] or None
+            foto = _foto(perfil.image)
             excluido = bool(perfil.is_bot or perfil.deleted or uid == propio)
         db.execute(
-            "update lista_asistentes set nombre = %s, cargo = %s, excluido = %s "
-            "where lista_id = %s and slack_user_id = %s",
-            (nombre, cargo, excluido, fila["lista_id"], uid),
+            "update lista_asistentes set nombre = %s, cargo = %s, foto_url = %s, "
+            "excluido = %s, perfil_at = now() where lista_id = %s and slack_user_id = %s",
+            (nombre, cargo, foto, excluido, fila["lista_id"], uid),
         )
         resultado.perfiles += 1
 

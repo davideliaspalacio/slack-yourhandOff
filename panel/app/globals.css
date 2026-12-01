@@ -108,10 +108,17 @@ details > summary { cursor: pointer; }
 .evento .buscar { width: 100%; font-size: 16px; padding: 12px 14px; margin-bottom: 10px; }
 .evento .card.person { padding: 0; }
 .evento .card.person.hablado { opacity: .75; }
-.evento .resumen { display: grid; gap: 4px; width: 100%; padding: 14px 16px; text-align: left;
+.evento .resumen { display: grid; grid-template-columns: auto 1fr; column-gap: 12px; row-gap: 4px;
+                   width: 100%; padding: 14px 16px; text-align: left;
                    background: transparent; border: 0; color: inherit; font: inherit; cursor: pointer;
                    min-height: 64px; }
 .evento .resumen .head { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
+.evento .resumen > * { grid-column: 2; }
+.evento .resumen > .foto { grid-column: 1; grid-row: 1 / span 3; align-self: start; }
+.evento .foto { width: 56px; height: 56px; border-radius: 50%; object-fit: cover; background: var(--line); }
+.evento .foto.grande { width: 112px; height: 112px; border-radius: 14px; grid-row: 1 / span 6; }
+.evento .foto.sin { display: grid; place-items: center; font-weight: 600; color: var(--muted); }
+.evento .foto.grande.sin { font-size: 32px; }
 .evento .puesto { font-weight: 400; }
 .evento .pill.aparte { opacity: .7; }
 .evento button.link { border: 0; background: transparent; padding: 0; min-height: 0; font: inherit;

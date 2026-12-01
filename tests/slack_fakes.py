@@ -158,8 +158,12 @@ class FakeReader:
     def set_members(self, channel: str, *user_ids: str) -> None:
         self.channel_members[channel] = set(user_ids)
 
-    def add_profile(self, user_id, real_name, title="", email="", is_bot=False, deleted=False):
-        self.profiles[user_id] = UserProfile(user_id, real_name, title, email, is_bot, deleted)
+    def add_profile(
+        self, user_id, real_name, title="", email="", is_bot=False, deleted=False, image=""
+    ):
+        self.profiles[user_id] = UserProfile(
+            user_id, real_name, title, email, is_bot, deleted, image
+        )
 
     def add_dm(self, dm_id: str, user: str, **extra) -> None:
         """Un DM uno a uno en la lista de conversaciones del dueño. `extra`

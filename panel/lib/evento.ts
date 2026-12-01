@@ -49,6 +49,28 @@ export type Nota = {
   id: string; slack_user_id: string; texto: string; autor: string | null; created_at: string;
 };
 
+// La foto de perfil de Slack. La dirección la guardó el worker tal como la da Slack;
+// antes de ponerla en un `src` se comprueba que es una imagen https de Slack (o de
+// Gravatar, que es lo que Slack usa para quien no subió foto).
+const HOSTS_FOTO = ["slack-edge.com", "slack.com", "gravatar.com"];
+export function fotoSegura(url: unknown): string | null {
+  if (typeof url !== "string" || !url || url.length > 500 || /[\s<>"']/.test(url)) return null;
+  let partes: URL;
+  try {
+    partes = new URL(url);
+  } catch {
+    return null;
+  }
+  if (partes.protocol !== "https:" || partes.username || partes.password || partes.port) return null;
+  const host = partes.hostname.toLowerCase();
+  return HOSTS_FOTO.some((h) => host === h || host.endsWith(`.${h}`)) ? url : null;
+}
+
+// Las iniciales, para quien no tiene foto.
+export const iniciales = (nombre: string | null | undefined) =>
+  (nombre ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? "").join("") || "?";
+
 // Los primeros de la lista: a quién buscar en persona.
 export const TOP = 20;
 

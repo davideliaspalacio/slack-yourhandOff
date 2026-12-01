@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
-  motivos, plano,
+  iniciales, motivos, plano,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
@@ -21,7 +21,9 @@ const FILTROS: [Filtro, string][] = [
 // apuntar se pintan al momento y se confirman después; si el servidor dice que no, se
 // deshace y se enseña el error.
 export function ListaEvento(
-  { listaId, asistentes, notas }: { listaId: string; asistentes: Asistente[]; notas: Nota[] },
+  { listaId, asistentes, notas, fotos }: {
+    listaId: string; asistentes: Asistente[]; notas: Nota[]; fotos: Record<string, string>;
+  },
 ) {
   const [busqueda, setBusqueda] = useState("");
   const [filtro, setFiltro] = useState<Filtro>("top");
@@ -143,6 +145,7 @@ export function ListaEvento(
         {visibles.map(({ a, puesto }) => (
           <Persona
             key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
+            foto={fotos[a.slack_user_id] ?? null}
             notas={notasDe.get(a.slack_user_id) ?? []}
             abierto={abierto === a.slack_user_id}
             alAbrir={() => setAbierto(abierto === a.slack_user_id ? null : a.slack_user_id)}
@@ -161,10 +164,25 @@ export function ListaEvento(
   );
 }
 
+// La foto es de Slack y se pide tal cual a su servidor de imágenes: un <img> normal, sin
+// pasar por el optimizador de Next (que exigiría dar de alta esos dominios). Sin foto, o
+// si no carga, las iniciales.
+function Foto({ url, nombre, grande }: { url: string | null; nombre: string | null; grande: boolean }) {
+  const [rota, setRota] = useState(false);
+  const clase = `foto${grande ? " grande" : ""}`;
+  if (!url || rota) return <span className={`${clase} sin`} aria-hidden="true">{iniciales(nombre)}</span>;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img className={clase} src={url} alt={nombre ? `Photo of ${nombre}` : ""} loading="lazy"
+      referrerPolicy="no-referrer" onError={() => setRota(true)} />
+  );
+}
+
 function Persona({
-  a, puesto, hablado, notas, abierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
+  a, puesto, hablado, foto, notas, abierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
 }: {
-  a: Asistente; puesto: number | null; hablado: boolean; notas: Nota[]; abierto: boolean;
+  a: Asistente; puesto: number | null; hablado: boolean; foto: string | null; notas: Nota[];
+  abierto: boolean;
   alAbrir: () => void; alMarcar: (valor: boolean) => void;
   alCambiarTipo: (tipo: Tipo) => void;
   alApuntar: (texto: string, limpiar: () => void) => void;
@@ -180,6 +198,7 @@ function Persona({
   return (
     <div className={`card person${hablado ? " hablado" : ""}`}>
       <button type="button" className="resumen" onClick={alAbrir} aria-expanded={abierto}>
+        <Foto url={foto} nombre={a.nombre} grande={abierto} />
         <span className="head">
           <span className="name">
             {puesto != null && <span className="muted puesto">{puesto}. </span>}

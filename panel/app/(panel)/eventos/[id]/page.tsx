@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { acceso } from "@/lib/acceso";
-import type { Asistente, Nota } from "@/lib/evento";
+import { type Asistente, type Nota, fotoSegura } from "@/lib/evento";
 import { canalLabel, hace } from "@/lib/format";
 import { SinAcceso } from "../../SinAcceso";
 import { ListaEvento } from "./ListaEvento";
@@ -24,6 +24,14 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
   const { data: notas } = await supabase.from("lista_notas")
     .select("id, slack_user_id, texto, autor, created_at").eq("lista_id", id)
     .order("created_at", { ascending: true }).limit(5000);
+  // La foto vive en la tabla, no en la vista: se pide aparte y se junta por persona.
+  const { data: fotosData } = await supabase.from("lista_asistentes")
+    .select("slack_user_id, foto_url").eq("lista_id", id).not("foto_url", "is", null).limit(5000);
+  const fotos: Record<string, string> = {};
+  for (const f of (fotosData ?? []) as { slack_user_id: string; foto_url: string }[]) {
+    const segura = fotoSegura(f.foto_url);
+    if (segura) fotos[f.slack_user_id] = segura;
+  }
   const { data: canal } = await supabase.from("canales")
     .select("nombre").eq("channel_id", lista.slack_channel_id).maybeSingle();
 
@@ -44,6 +52,7 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
         listaId={lista.id}
         asistentes={(filas ?? []) as unknown as Asistente[]}
         notas={(notas ?? []) as unknown as Nota[]}
+        fotos={fotos}
       />
     </>
   );

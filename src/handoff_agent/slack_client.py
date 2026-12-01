@@ -83,6 +83,8 @@ class UserProfile:
     email: str
     is_bot: bool
     deleted: bool
+    # La dirección de la foto de perfil (0043). Solo la dirección: nunca se descarga.
+    image: str = ""
 
 
 def _web_client(token: str, cookie: str | None = None) -> WebClient:
@@ -339,6 +341,7 @@ class FoundersClubReader:
             email=profile.get("email") or "",
             is_bot=bool(user.get("is_bot")),
             deleted=bool(user.get("deleted")),
+            image=profile.get("image_192") or profile.get("image_72") or "",
         )
 
     def permalink(self, channel: str, ts: str) -> str | None:

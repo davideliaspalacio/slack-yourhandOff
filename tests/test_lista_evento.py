@@ -82,6 +82,24 @@ def test_the_roster_becomes_the_list_with_names_and_titles(lista, reader):
     assert filas["UADA"]["excluido"] is False
 
 
+def test_the_profile_photo_is_kept_and_a_strange_address_is_not(lista, reader):
+    reader.add_profile("UADA", "Ada Ruiz", image="https://avatars.slack-edge.com/ada_192.jpg")
+    reader.add_profile("UBEN", "Ben Soto", image="javascript:alert(1)")
+    lista_evento.sincronizar(reader)
+    filas = asistentes()
+    assert filas["UADA"]["foto_url"] == "https://avatars.slack-edge.com/ada_192.jpg"
+    assert filas["UBEN"]["foto_url"] is None
+
+
+def test_a_list_from_before_the_photos_gets_them_on_the_next_pass(lista, reader):
+    lista_evento.sincronizar(reader)
+    db.execute("update lista_asistentes set perfil_at = null, foto_url = null")
+    reader.add_profile("UADA", "Ada Ruiz", image="https://avatars.slack-edge.com/ada_192.jpg")
+    assert lista_evento.sincronizar(reader).perfiles == 4
+    assert asistentes()["UADA"]["foto_url"] == "https://avatars.slack-edge.com/ada_192.jpg"
+    assert lista_evento.sincronizar(reader).perfiles == 0
+
+
 def test_bots_and_the_reader_account_are_kept_out(lista, reader):
     lista_evento.sincronizar(reader)
     filas = asistentes()
