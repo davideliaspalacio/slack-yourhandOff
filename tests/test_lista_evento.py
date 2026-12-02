@@ -469,6 +469,19 @@ def test_what_could_not_be_looked_at_is_never_called_closed(lista, reader, board
     assert vacantes("UADA") == ("sin_comprobar", [], 30)
 
 
+def test_a_linkedin_posting_that_cannot_be_opened_follows_the_search(lista, reader, boards):
+    url = "https://www.linkedin.com/jobs/view/4288087125"
+    contratando("UADA", ["Recruiting Coach"], [url])
+    contratando("UBEN", ["Recruiting Coach"], [url], empresa="Beta")
+    lista_evento.sincronizar(reader)
+    # La búsqueda contestó y la vacante no está: se cerró.
+    lista_evento.comprobar_vacantes()
+    # La búsqueda de LinkedIn falló: no se sabe.
+    boards["errores"] = ["linkedin: HTTPError: 429"]
+    lista_evento.comprobar_vacantes()
+    assert sorted([vacantes("UADA")[0], vacantes("UBEN")[0]]) == ["cerradas", "sin_comprobar"]
+
+
 def test_a_linkedin_posting_that_answers_open_counts(lista, reader, boards):
     url = "https://www.linkedin.com/jobs/view/4489979554"
     contratando("UADA", ["Spa Coordinator"], [url])

@@ -267,8 +267,9 @@ def _comprobar(empresa: str, dossier: dict) -> tuple[str, list[dict]]:
     Dos comprobaciones, y solo cuenta lo que alguna confirma:
     1. Una búsqueda nueva en LinkedIn e Indeed (`jobs.ofertas_actuales`).
     2. Cada enlace que guardó el research: una publicación de LinkedIn se abre y se lee
-       si sigue aceptando candidatos; una de Indeed tiene que seguir en la búsqueda; la
-       página de empleo de la empresa tiene que seguir nombrando el rol.
+       si sigue aceptando candidatos (y si LinkedIn no deja abrirla, tiene que seguir en
+       la búsqueda); una de Indeed tiene que seguir en la búsqueda; la página de empleo
+       de la empresa tiene que seguir nombrando el rol.
     Sin ninguna abierta: `cerradas` si todo lo que había se pudo mirar, `sin_comprobar`
     si algo no se dejó mirar (nunca se da por cerrado lo que no se vio)."""
     contratacion = dossier.get("contratacion") if isinstance(dossier, dict) else None
@@ -306,7 +307,11 @@ def _comprobar(empresa: str, dossier: dict) -> tuple[str, list[dict]]:
                 continue
             estado = jobs.linkedin_abierta(li)
             if estado is None:
-                sin_mirar = True
+                # LinkedIn no dejó abrir la ficha (pasa desde un servidor). Entonces
+                # manda la búsqueda, igual que con Indeed: si contestó y la vacante no
+                # está entre las abiertas, se cerró; si no contestó, no se sabe.
+                if "linkedin" in fallaron:
+                    sin_mirar = True
             elif estado:
                 anotar(roles[0] if len(roles) == 1 else "Open role", url)
         elif jk:
