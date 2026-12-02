@@ -261,6 +261,98 @@ def test_a_manual_mark_can_say_client(panel):
     assert tipo_y_puntos("UADA")[0] == "cliente"
 
 
+# --- tamaño de la empresa y enlaces a las vacantes (0045) ---
+
+
+def con_contenido(uid, cambios):
+    persona = con_dossier(uid, "Ada Ruiz")
+    db.execute(
+        "update dossiers set content = content || %s::jsonb where prospect_id = %s",
+        (json.dumps(cambios), persona["id"]),
+    )
+
+
+def tamano(uid):
+    fila = db.fetch_one(
+        "select empleados, empleados_fuente, empleados_fecha from lista_asistentes_vista "
+        "where slack_user_id = %s",
+        (uid,),
+    )
+    return fila["empleados"], fila["empleados_fuente"], fila["empleados_fecha"]
+
+
+def test_the_linkedin_headcount_wins_and_says_where_it_comes_from(lista, reader):
+    con_contenido(
+        "UADA",
+        {
+            "empresa": {"empleados_aprox": 5},
+            "datos_proveedor": {
+                "empleados_linkedin": 31,
+                "consultado": "2026-11-19",
+                "rango_empleados": {"min": 2, "max": 10},
+                "ingresos_anuales_usd": 29837000,
+            },
+        },
+    )
+    lista_evento.sincronizar(reader)
+    assert tamano("UADA") == (31, "linkedin", "2026-11-19")
+
+
+def test_the_last_month_of_the_series_is_the_next_best(lista, reader):
+    con_contenido(
+        "UADA",
+        {
+            "datos_proveedor": {
+                "consultado": "2026-10-20",
+                "evolucion_mensual": [
+                    {"mes": "2026-09", "empleados": 27},
+                    {"mes": "2026-10", "empleados": 30},
+                ],
+            }
+        },
+    )
+    lista_evento.sincronizar(reader)
+    assert tamano("UADA") == (30, "linkedin", "2026-10-20")
+
+
+def test_the_researched_number_is_used_and_labelled_as_such(lista, reader):
+    con_contenido("UADA", {"empresa": {"empleados_aprox": 12}})
+    lista_evento.sincronizar(reader)
+    empleados, fuente, fecha = tamano("UADA")
+    assert (empleados, fuente) == (12, "research")
+    assert fecha is not None
+
+
+def test_no_number_means_no_size_not_a_guess(lista, reader):
+    con_contenido(
+        "UADA",
+        {
+            "empresa": {"empleados_aprox": "about fifty"},
+            "datos_proveedor": {
+                "empleados_linkedin": "many",
+                "rango_empleados": {"min": 11, "max": 50},
+                "evolucion_mensual": "x",
+            },
+        },
+    )
+    lista_evento.sincronizar(reader)
+    assert tamano("UADA") == (None, None, None)
+    assert tamano("UBEN") == (None, None, None)
+
+
+def test_the_job_postings_come_with_the_list(lista, reader):
+    con_contenido(
+        "UADA",
+        {"contratacion": {"vacantes_abiertas": 1, "fuentes": ["https://indeed.com/viewjob?jk=1"]}},
+    )
+    con_contenido("UBEN", {"contratacion": {"fuentes": "nope"}})
+    lista_evento.sincronizar(reader)
+    filas = db.fetch_all(
+        "select slack_user_id, vacantes_enlaces from lista_asistentes_vista order by 1"
+    )
+    assert [f["vacantes_enlaces"] for f in filas] == [["https://indeed.com/viewjob?jk=1"], []]
+
+
 # --- la cola y la entrega ---
 
 

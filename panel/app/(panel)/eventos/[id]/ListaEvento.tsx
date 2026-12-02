@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
-  SIN_FOTO, motivos, nivelPuntos, plano, yaConocido,
+  SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, plano, tamanoCorto, tamanoFuente, textos,
+  yaConocido,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
@@ -197,6 +198,12 @@ function Persona({
   const linkedin = perfil ?? busquedaLinkedin(a.nombre, empresa);
   const razones = motivos(a);
   const pendiente = estadoResearch(a);
+  const tamano = tamanoCorto(a);
+  const fuenteTamano = tamanoFuente(a);
+  // Las vacantes, a un toque y sin tener que abrir la tarjeta: es lo primero que se
+  // quiere leer antes de hablar con alguien que está contratando.
+  const vacantes = (a.vacantes_abiertas ?? 0) > 0 ? enlacesVacantes(a) : [];
+  const roles = textos(a.roles, 3).join(", ");
 
   return (
     <div className={`card person${hablado ? " hablado" : ""}`}>
@@ -220,6 +227,7 @@ function Persona({
         <span className="muted">
           {[cargo, empresa].filter(Boolean).join(" · ") || "—"}
         </span>
+        {tamano && <span className="tamano">{tamano}</span>}
         {yaConocido(a) && (
           <span className="conocido">
             Met before{a.crm_empresa ? `: ${a.crm_empresa} has a deal in HubSpot` : ""}
@@ -237,6 +245,19 @@ function Persona({
         )}
       </button>
 
+      {vacantes.length > 0 && (
+        <div className="vacantes">
+          {vacantes.map((v, i) => (
+            <a key={v.url} href={v.url} target="_blank" rel="noreferrer" className="vacante">
+              <span className="titulo">
+                {i === 0 && roles ? `Open role: ${roles}` : "Another posting"}
+              </span>
+              <span className="sitio">View on {v.sitio} ↗</span>
+            </a>
+          ))}
+        </div>
+      )}
+
       {abierto && (
         <div className="detalle">
           {a.senal_cita && (
@@ -253,9 +274,14 @@ function Persona({
           )}
           {a.razon && <p className="muted">Fit: {a.razon}</p>}
           <p className="muted">
-            {[a.sector, a.ubicacion, a.empleados_aprox ? `~${a.empleados_aprox} people` : null,
-              a.estado ? estadoLabel(a.estado) : null].filter(Boolean).join(" · ")}
+            {[a.sector, a.ubicacion, a.estado ? estadoLabel(a.estado) : null]
+              .filter(Boolean).join(" · ")}
             {pendiente && <> {pendiente}.</>}
+          </p>
+          <p className="muted">
+            {tamano
+              ? <>Company size: <strong>{tamano}</strong> (source: {fuenteTamano})</>
+              : "Company size: no reliable number found"}
           </p>
           <p className="enlaces">
             {linkedin && (

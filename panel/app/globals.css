@@ -128,6 +128,14 @@ details > summary { cursor: pointer; }
 .evento .pill.puntos.medio { border-color: var(--media); color: var(--media); }
 .evento .pill.puntos.bajo { color: var(--muted); }
 .evento .conocido { color: var(--accent); font-weight: 600; }
+.evento .tamano { font-weight: 600; }
+/* Las vacantes: un botón grande por publicación, visible sin abrir la tarjeta. */
+.evento .vacantes { display: grid; gap: 8px; padding: 0 16px 14px; }
+.evento a.vacante { display: grid; gap: 2px; padding: 12px 14px; min-height: 48px; border-radius: 10px;
+                    border: 1px solid var(--media); color: inherit; text-decoration: none; }
+.evento a.vacante:hover { background: var(--warn); text-decoration: none; }
+.evento a.vacante .titulo { font-weight: 600; color: var(--media); overflow-wrap: anywhere; }
+.evento a.vacante .sitio { color: var(--accent); font-size: 14px; }
 .evento button.link { border: 0; background: transparent; padding: 0; min-height: 0; font: inherit;
                       color: var(--accent); cursor: pointer; }
 .evento .razon { color: var(--media); font-weight: 600; }

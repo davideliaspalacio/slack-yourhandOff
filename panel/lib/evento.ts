@@ -39,7 +39,54 @@ export type Asistente = {
   // que no cerró. `crm_empresa` es el nombre de esa empresa en HubSpot.
   crm: "cliente" | "conocido" | null;
   crm_empresa: string | null;
+  // El tamaño de la empresa, solo cuando hay un número con fuente (0045): el contador
+  // de LinkedIn o el que el research leyó en una página citada. Sin eso, null.
+  empleados: number | null;
+  empleados_fuente: "linkedin" | "research" | null;
+  empleados_fecha: string | null;
+  // Las páginas donde el research vio las vacantes abiertas.
+  vacantes_enlaces: unknown;
 };
+
+const MESES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// "31 employees", para la línea de la tarjeta. null si no hay un número fiable.
+export const tamanoCorto = (a: Asistente): string | null =>
+  a.empleados == null || a.empleados < 1
+    ? null
+    : `${a.empleados.toLocaleString("en-US")} employee${a.empleados === 1 ? "" : "s"}`;
+
+// De dónde sale el número y de cuándo es: "LinkedIn, Nov 2026".
+export function tamanoFuente(a: Asistente): string | null {
+  if (tamanoCorto(a) == null) return null;
+  const fuente = a.empleados_fuente === "linkedin" ? "LinkedIn" : "their website or a cited page";
+  const m = /^(\d{4})-(\d{2})/.exec(a.empleados_fecha ?? "");
+  const mes = m ? MESES[Number(m[2]) - 1] : null;
+  return mes && m ? `${fuente}, ${mes} ${m[1]}` : fuente;
+}
+
+// Las publicaciones de las vacantes, listas para un href. Las escribió un modelo
+// leyendo páginas ajenas: solo http(s), sin espacios, y como mucho tres.
+export type EnlaceVacante = { url: string; sitio: string };
+export function enlacesVacantes(a: Asistente, max = 3): EnlaceVacante[] {
+  const salida: EnlaceVacante[] = [];
+  for (const valor of Array.isArray(a.vacantes_enlaces) ? a.vacantes_enlaces : []) {
+    if (typeof valor !== "string" || valor.length > 600 || /[\s<>"']/.test(valor)) continue;
+    let partes: URL;
+    try {
+      partes = new URL(valor);
+    } catch {
+      continue;
+    }
+    if (partes.protocol !== "https:" && partes.protocol !== "http:") continue;
+    if (partes.username || partes.password) continue;
+    const sitio = partes.hostname.toLowerCase().replace(/^www\./, "");
+    if (salida.some((e) => e.url === valor)) continue;
+    salida.push({ url: valor, sitio });
+    if (salida.length >= max) break;
+  }
+  return salida;
+}
 
 export type Tipo = "prospecto" | "competidor" | "club" | "cliente";
 export const TIPO_LABELS: Record<Tipo, string> = {
