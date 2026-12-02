@@ -48,6 +48,17 @@ HORAS_VACANTES_CON = 24
 HORAS_VACANTES_SIN = 72
 HORAS_VACANTES_REINTENTO = 6
 MAX_VACANTES_GUARDADAS = 8
+# Sitios donde un rol nombrado no es una vacante viva (ver `_comprobar`).
+REDES_SOCIALES = (
+    "linkedin.com",
+    "instagram.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "youtube.com",
+    "threads.net",
+)
 ABIERTAS, CERRADAS, NINGUNA, SIN_COMPROBAR = "abiertas", "cerradas", "ninguna", "sin_comprobar"
 MAX_FOTO = 500
 
@@ -318,6 +329,10 @@ def _comprobar(empresa: str, dossier: dict) -> tuple[str, list[dict]]:
             # Indeed no deja abrir la ficha: vale la búsqueda, si es que contestó.
             if jk not in en_busqueda and "indeed" in fallaron:
                 sin_mirar = True
+        elif _sitio(url).endswith(REDES_SOCIALES):
+            # Un post en una red social no prueba nada hoy: el texto "we're hiring" sigue
+            # ahí años después de cubrirse el puesto.
+            sin_mirar = True
         elif roles:
             # La página de empleo de la empresa: el rol tiene que seguir nombrado en ella.
             try:

@@ -504,6 +504,15 @@ def test_a_careers_page_must_still_name_the_role(lista, reader, boards):
     assert [v["titulo"] for v in abiertas] == ["Social Media Manager"]
 
 
+def test_an_old_social_post_never_proves_an_open_role(lista, reader, boards):
+    url = "https://www.linkedin.com/posts/ada_hiring-contentcreator-activity-7106390571631460352"
+    contratando("UADA", ["Content Creator"], [url])
+    boards["paginas"] = {url: "We are hiring a Content Creator!"}
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    assert vacantes("UADA")[0] == "sin_comprobar"
+
+
 def test_a_careers_page_that_does_not_load_is_not_checked(lista, reader, boards):
     contratando("UADA", ["Designer"], ["https://acme.com/careers"])
     lista_evento.sincronizar(reader)
