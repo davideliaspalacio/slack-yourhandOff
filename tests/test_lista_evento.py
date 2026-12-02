@@ -353,6 +353,187 @@ def test_the_job_postings_come_with_the_list(lista, reader):
     assert [f["vacantes_enlaces"] for f in filas] == [["https://indeed.com/viewjob?jk=1"], []]
 
 
+# --- vacantes comprobadas (0046) ---
+
+
+def oferta(titulo, url, site="indeed"):
+    return lista_evento.jobs.JobPosting(titulo, "Acme", "Remote", url, site)
+
+
+@pytest.fixture
+def boards(monkeypatch):
+    """Los boards y las páginas, sin red. Cada test dice qué contestan."""
+    estado = {"ofertas": [], "errores": [], "linkedin": {}, "paginas": {}, "buscadas": []}
+
+    def actuales(company, limit=10):
+        estado["buscadas"].append(company)
+        return lista_evento.jobs.OfertasCuenta(list(estado["ofertas"]), list(estado["errores"]))
+
+    def pagina(url, max_chars=0, prospect_id=None):
+        if url not in estado["paginas"]:
+            raise lista_evento.web.PageUnavailable(url)
+        return lista_evento.web.PageContent(url, url, "t", estado["paginas"][url])
+
+    monkeypatch.setattr(lista_evento.jobs, "ofertas_actuales", actuales)
+    monkeypatch.setattr(
+        lista_evento.jobs, "linkedin_abierta", lambda job_id: estado["linkedin"].get(job_id)
+    )
+    monkeypatch.setattr(lista_evento.web, "leer_sitio", pagina)
+    return estado
+
+
+def contratando(uid, roles, enlaces, latam=(), empresa="Acme"):
+    persona = con_dossier(uid, "Ada Ruiz", puntuacion=1)
+    db.execute("update prospects set company_name = %s where id = %s", (empresa, persona["id"]))
+    db.execute(
+        "update dossiers set content = content || %s::jsonb where prospect_id = %s",
+        (
+            json.dumps(
+                {
+                    "contratacion": {
+                        "vacantes_abiertas": len(roles),
+                        "roles": list(roles),
+                        "roles_deslocalizables": list(latam),
+                        "fuentes": list(enlaces),
+                    }
+                }
+            ),
+            persona["id"],
+        ),
+    )
+
+
+def vacantes(uid):
+    fila = db.fetch_one(
+        "select vacantes_estado, vacantes_ok, puntos from lista_asistentes_vista "
+        "where slack_user_id = %s",
+        (uid,),
+    )
+    return fila["vacantes_estado"], fila["vacantes_ok"], fila["puntos"]
+
+
+def test_before_the_check_the_dossier_still_counts(lista, reader, boards):
+    contratando("UADA", ["SDR"], ["https://indeed.com/viewjob?jk=aaaaaaaa1"], latam=["SDR"])
+    lista_evento.sincronizar(reader)
+    assert vacantes("UADA") == (None, [], 40)
+
+
+def test_a_role_still_listed_today_is_confirmed_open(lista, reader, boards):
+    url = "https://www.indeed.com/viewjob?jk=aaaaaaaa1"
+    contratando("UADA", ["Editorial Coordinator"], [url], latam=["Editorial Coordinator"])
+    boards["ofertas"] = [oferta("Editorial Coordinator", url)]
+    lista_evento.sincronizar(reader)
+    assert lista_evento.comprobar_vacantes() == 1
+    estado, abiertas, puntos = vacantes("UADA")
+    assert (estado, puntos) == ("abiertas", 40)
+    assert abiertas == [
+        {"titulo": "Editorial Coordinator", "url": url, "sitio": "indeed.com", "latam": True}
+    ]
+    assert boards["buscadas"] == ["Acme"]
+
+
+def test_a_role_that_is_gone_is_closed_and_stops_counting(lista, reader, boards):
+    contratando(
+        "UADA",
+        ["Growth Marketer"],
+        ["https://www.linkedin.com/jobs/view/growth-at-acme-4316288878"],
+    )
+    boards["linkedin"] = {"4316288878": False}
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    assert vacantes("UADA") == ("cerradas", [], 10)
+
+
+def test_a_new_role_replaces_the_old_one(lista, reader, boards):
+    contratando(
+        "UADA",
+        ["Tax Senior"],
+        ["https://www.indeed.com/viewjob?jk=bbbbbbbb2"],
+        latam=["Tax Senior"],
+    )
+    nueva = "https://www.indeed.com/viewjob?jk=cccccccc3"
+    boards["ofertas"] = [oferta("Receptionist", nueva)]
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    estado, abiertas, puntos = vacantes("UADA")
+    assert estado == "abiertas"
+    assert [(v["titulo"], v["latam"]) for v in abiertas] == [("Receptionist", False)]
+    assert puntos == 30  # contrata (20) + encaje 1 (10); el rol de LATAM ya no está
+
+
+def test_what_could_not_be_looked_at_is_never_called_closed(lista, reader, boards):
+    contratando("UADA", ["SDR"], ["https://www.indeed.com/viewjob?jk=aaaaaaaa1"])
+    boards["errores"] = ["indeed: HTTPError: 403"]
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    assert vacantes("UADA") == ("sin_comprobar", [], 30)
+
+
+def test_a_linkedin_posting_that_answers_open_counts(lista, reader, boards):
+    url = "https://www.linkedin.com/jobs/view/4489979554"
+    contratando("UADA", ["Spa Coordinator"], [url])
+    boards["linkedin"] = {"4489979554": True}
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    estado, abiertas, _ = vacantes("UADA")
+    assert estado == "abiertas" and abiertas[0]["url"] == url
+    assert abiertas[0]["titulo"] == "Spa Coordinator"
+
+
+def test_a_careers_page_must_still_name_the_role(lista, reader, boards):
+    url = "https://acme.com/careers"
+    contratando("UADA", ["Social Media Manager", "Designer"], [url])
+    boards["paginas"] = {url: "We are hiring a Social-Media Manager. Apply now."}
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    estado, abiertas, _ = vacantes("UADA")
+    assert estado == "abiertas"
+    assert [v["titulo"] for v in abiertas] == ["Social Media Manager"]
+
+
+def test_a_careers_page_that_does_not_load_is_not_checked(lista, reader, boards):
+    contratando("UADA", ["Designer"], ["https://acme.com/careers"])
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    assert vacantes("UADA")[0] == "sin_comprobar"
+
+
+def test_someone_who_was_not_hiring_and_still_is_not(lista, reader, boards):
+    persona = con_dossier("UADA", "Ada Ruiz", puntuacion=2)
+    db.execute("update prospects set company_name = 'Acme' where id = %s", (persona["id"],))
+    lista_evento.sincronizar(reader)
+    lista_evento.comprobar_vacantes()
+    assert vacantes("UADA") == ("ninguna", [], 20)
+
+
+def test_the_check_is_not_repeated_before_its_time_and_goes_one_by_one(lista, reader, boards):
+    contratando("UADA", ["SDR"], [])
+    contratando("UBEN", ["SDR"], [], empresa="Beta")
+    lista_evento.sincronizar(reader)
+    assert lista_evento.comprobar_vacantes() == 1
+    assert lista_evento.comprobar_vacantes() == 1
+    assert lista_evento.comprobar_vacantes() == 0
+    assert sorted(boards["buscadas"]) == ["Acme", "Beta"]
+
+
+def test_a_crash_in_the_check_leaves_it_unchecked(lista, reader, boards, monkeypatch):
+    contratando("UADA", ["SDR"], [])
+
+    def roto(company, limit=10):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lista_evento.jobs, "ofertas_actuales", roto)
+    lista_evento.sincronizar(reader)
+    assert lista_evento.comprobar_vacantes() == 1
+    assert vacantes("UADA")[0] == "sin_comprobar"
+
+
+def test_competitors_and_club_staff_are_not_checked(lista, reader, boards):
+    contratando("UADA", ["SDR"], [], empresa="The Founders Club")
+    lista_evento.sincronizar(reader)
+    assert lista_evento.comprobar_vacantes() == 0
+
+
 # --- la cola y la entrega ---
 
 

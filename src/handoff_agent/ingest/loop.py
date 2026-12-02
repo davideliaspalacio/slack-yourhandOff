@@ -317,6 +317,12 @@ def _listas_evento(reader) -> None:
         return
     if marcados:
         logger.info("listas de evento: %d asistente(s) cruzado(s) con HubSpot", marcados)
+    try:
+        # Que las vacantes que enseña la lista sigan abiertas (0046): una búsqueda nueva
+        # en los boards, de a una empresa por vuelta. No usa el modelo.
+        lista_evento.comprobar_vacantes()
+    except Exception:
+        logger.exception("listas de evento: la comprobación de vacantes falló; se reintenta")
 
 
 def _seguimiento(reader=None) -> None:

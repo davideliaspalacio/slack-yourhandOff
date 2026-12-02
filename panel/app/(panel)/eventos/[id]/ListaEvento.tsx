@@ -5,7 +5,7 @@ import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
   SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, plano, tamanoCorto, tamanoFuente, textos,
-  yaConocido,
+  vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
@@ -202,7 +202,11 @@ function Persona({
   const fuenteTamano = tamanoFuente(a);
   // Las vacantes, a un toque y sin tener que abrir la tarjeta: es lo primero que se
   // quiere leer antes de hablar con alguien que está contratando.
-  const vacantes = (a.vacantes_abiertas ?? 0) > 0 ? enlacesVacantes(a) : [];
+  // Primero las que se confirmaron abiertas hoy. Las del dossier solo salen mientras no
+  // se hayan podido comprobar, y dicen que no están comprobadas.
+  const abiertas = vacantesAbiertas(a);
+  const sinComprobar = vacantesSinComprobar(a) ? enlacesVacantes(a) : [];
+  const cerrada = vacanteCerrada(a);
   const roles = textos(a.roles, 3).join(", ");
 
   return (
@@ -245,16 +249,38 @@ function Persona({
         )}
       </button>
 
-      {vacantes.length > 0 && (
+      {abiertas.length > 0 && (
         <div className="vacantes">
-          {vacantes.map((v, i) => (
+          {abiertas.map((v) => (
             <a key={v.url} href={v.url} target="_blank" rel="noreferrer" className="vacante">
+              <span className="titulo">Open role: {v.titulo}</span>
+              <span className="sitio">View on {v.sitio} ↗</span>
+            </a>
+          ))}
+          <span className="muted comprobado">
+            ✓ Confirmed open {a.vacantes_at ? hace(a.vacantes_at) : "today"}
+          </span>
+        </div>
+      )}
+      {sinComprobar.length > 0 && (
+        <div className="vacantes">
+          {sinComprobar.map((v, i) => (
+            <a key={v.url} href={v.url} target="_blank" rel="noreferrer"
+              className="vacante dudosa">
               <span className="titulo">
-                {i === 0 && roles ? `Open role: ${roles}` : "Another posting"}
+                {i === 0 && roles ? `Not verified: ${roles}` : "Not verified: another posting"}
               </span>
               <span className="sitio">View on {v.sitio} ↗</span>
             </a>
           ))}
+          <span className="muted comprobado">Seen when we researched them. It may be closed.</span>
+        </div>
+      )}
+      {cerrada && (
+        <div className="vacantes">
+          <span className="muted comprobado">
+            {cerrada} (checked {a.vacantes_at ? hace(a.vacantes_at) : "today"})
+          </span>
         </div>
       )}
 

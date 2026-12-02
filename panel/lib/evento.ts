@@ -46,7 +46,38 @@ export type Asistente = {
   empleados_fecha: string | null;
   // Las páginas donde el research vio las vacantes abiertas.
   vacantes_enlaces: unknown;
+  // Lo que salió al comprobarlas hoy contra los boards (0046). null: aún no le tocó.
+  vacantes_estado: "abiertas" | "cerradas" | "ninguna" | "sin_comprobar" | null;
+  vacantes_ok: unknown;
+  vacantes_at: string | null;
 };
+
+// Las vacantes confirmadas abiertas, listas para pintar. Vienen de los boards, así que
+// se validan igual que cualquier texto ajeno.
+export type VacanteAbierta = { titulo: string; url: string; sitio: string; latam: boolean };
+export function vacantesAbiertas(a: Asistente, max = 4): VacanteAbierta[] {
+  if (a.vacantes_estado !== "abiertas" || !Array.isArray(a.vacantes_ok)) return [];
+  const salida: VacanteAbierta[] = [];
+  for (const v of a.vacantes_ok as Record<string, unknown>[]) {
+    if (!v || typeof v.url !== "string" || typeof v.titulo !== "string") continue;
+    if (v.url.length > 600 || /[\s<>"']/.test(v.url) || !/^https?:\/\//.test(v.url)) continue;
+    let sitio: string;
+    try {
+      sitio = new URL(v.url).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      continue;
+    }
+    salida.push({ titulo: v.titulo.trim().slice(0, 160) || "Open role", url: v.url, sitio,
+      latam: v.latam === true });
+    if (salida.length >= max) break;
+  }
+  return salida;
+}
+
+// Si lo de contratar viene solo del dossier, sin comprobar todavía contra los boards.
+export const vacantesSinComprobar = (a: Asistente) =>
+  (a.vacantes_estado == null || a.vacantes_estado === "sin_comprobar")
+  && (a.vacantes_abiertas ?? 0) > 0;
 
 const MESES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -139,20 +170,33 @@ export const textos = (valor: unknown, max = 6): string[] =>
     .map((v) => v.trim().slice(0, 80))
     .slice(0, max);
 
-// Por qué está arriba, en el mismo orden que suma la vista.
+// Por qué está arriba, en el mismo orden que suma la vista. Lo de contratar solo se
+// afirma si la vacante se comprobó abierta; lo que aún no se pudo comprobar se dice así.
 export function motivos(a: Asistente): string[] {
   const salida: string[] = [];
   if (a.senal_cita) salida.push("Asked for help in the club");
-  const roles = textos(a.roles);
-  if ((a.vacantes_abiertas ?? 0) > 0) {
+  const abiertas = vacantesAbiertas(a, 8);
+  if (abiertas.length) {
+    salida.push(`Hiring now: ${abiertas.length} open role${abiertas.length === 1 ? "" : "s"} confirmed`);
+    const latam = abiertas.filter((v) => v.latam).map((v) => v.titulo);
+    if (latam.length) salida.push(`Coverable from LATAM: ${latam.slice(0, 3).join(", ")}`);
+  } else if (vacantesSinComprobar(a)) {
+    const roles = textos(a.roles);
     salida.push(
-      `Hiring: ${a.vacantes_abiertas} open role${a.vacantes_abiertas === 1 ? "" : "s"}`
+      `Hiring (not verified yet): ${a.vacantes_abiertas} role${a.vacantes_abiertas === 1 ? "" : "s"}`
       + (roles.length ? ` (${roles.slice(0, 3).join(", ")})` : ""),
     );
+    const latam = textos(a.roles_deslocalizables);
+    if (latam.length) salida.push(`Coverable from LATAM: ${latam.slice(0, 3).join(", ")}`);
   }
-  const latam = textos(a.roles_deslocalizables);
-  if (latam.length) salida.push(`Coverable from LATAM: ${latam.slice(0, 3).join(", ")}`);
   return salida;
+}
+
+// La vacante que tenía y ya no está, para decirlo en vez de callarlo.
+export function vacanteCerrada(a: Asistente): string | null {
+  if (a.vacantes_estado !== "cerradas") return null;
+  const roles = textos(a.roles, 3);
+  return roles.length ? `Role closed: ${roles.join(", ")}` : "Their open roles are closed";
 }
 
 // En qué va su research, para quien aún no tiene dossier.

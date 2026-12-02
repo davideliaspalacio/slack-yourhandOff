@@ -14,6 +14,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+import httpx
 from jobspy import scrape_jobs
 
 from .. import ledger
@@ -226,5 +227,108 @@ def ofertas_de_cuenta(
         action="ofertas_cuenta",
         payload={"company": company, "linkedin_company_id": linkedin_company_id},
         result={"count": len(postings), "scanned": escaneadas, "errores": errores},
+    )
+    return OfertasCuenta(postings=postings, errores=errores)
+
+
+# --- comprobar que una vacante sigue abierta (listas de evento, 0046) ---------------
+
+_ID_LINKEDIN_RE = re.compile(r"linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{6,})", re.IGNORECASE)
+_JK_INDEED_RE = re.compile(r"indeed\.[a-z.]+/.*[?&]jk=([0-9a-f]{8,})", re.IGNORECASE)
+_CERRADA_LINKEDIN = "no longer accepting applications"
+_NAVEGADOR = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def id_linkedin(url: str) -> str | None:
+    """El número de una publicación de LinkedIn, si la URL es de una vacante."""
+    hallado = _ID_LINKEDIN_RE.search(url or "")
+    return hallado.group(1) if hallado else None
+
+
+def jk_indeed(url: str) -> str | None:
+    """La clave de una publicación de Indeed (`jk=`), si la URL es de una vacante."""
+    hallado = _JK_INDEED_RE.search(url or "")
+    return hallado.group(1).lower() if hallado else None
+
+
+def _pedir(url: str) -> httpx.Response:
+    """Indirección para que los tests no salgan a la red."""
+    return httpx.get(url, headers=_NAVEGADOR, timeout=20, follow_redirects=True)
+
+
+def linkedin_abierta(job_id: str) -> bool | None:
+    """¿Sigue abierta esta publicación de LinkedIn? True, False, o None si no se pudo
+    saber (LinkedIn limita o cambió la página).
+
+    Lee la ficha pública de la vacante, la misma superficie sin cuenta que usa JobSpy.
+    Una vacante cerrada sigue teniendo ficha, pero dice "No longer accepting
+    applications"; una retirada responde 404."""
+    try:
+        respuesta = _pedir(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}")
+    except httpx.HTTPError:
+        return None
+    if respuesta.status_code in (404, 410):
+        return False
+    if respuesta.status_code != 200:
+        return None
+    texto = respuesta.text
+    if _CERRADA_LINKEDIN in texto.casefold():
+        return False
+    return True if "top-card-layout" in texto else None
+
+
+def ofertas_actuales(company: str, limit: int = 10) -> OfertasCuenta:
+    """Lo que LinkedIn e Indeed enseñan HOY como vacantes abiertas de `company`.
+
+    Es una búsqueda nueva, no la del dossier: una vacante que el research vio hace un
+    mes puede llevar semanas cerrada. Como `ofertas_de_cuenta`, dice qué board falló,
+    porque "no encontré nada" y "no pude mirar" no son lo mismo.
+
+    LinkedIn se busca en todo el mundo y, si JobSpy tropieza con el país de algún
+    resultado (lanza "Invalid country string"), otra vez solo en Estados Unidos."""
+    consultas = (
+        ("linkedin", ({"location": "Worldwide"}, {"location": "United States"})),
+        ("indeed", ({},)),
+    )
+    postings: list[JobPosting] = []
+    errores: list[str] = []
+    for site, intentos in consultas:
+        frame, fallo = None, None
+        for extra in intentos:
+            try:
+                frame = _scrape(
+                    site_name=[site], search_term=company, results_wanted=limit * 4, **extra
+                )
+                fallo = None
+                break
+            except Exception as exc:  # noqa: BLE001 - un board caído no tumba la comprobación
+                fallo = f"{site}: {type(exc).__name__}: {exc}"[:300]
+                if "Invalid country string" not in str(exc):
+                    break
+        if frame is None:
+            errores.append(fallo or f"{site}: sin respuesta")
+            continue
+        encontradas = [
+            JobPosting(
+                title=_text_or_empty(row.get("title")),
+                company=_text_or_empty(row.get("company")),
+                location=_text_or_empty(row.get("location")),
+                url=_text_or_empty(row.get("job_url")),
+                site=site,
+            )
+            for _, row in frame.iterrows()
+            if _coincide_empleador(_text_or_empty(row.get("company")), company)
+        ]
+        postings.extend(p for p in encontradas[:limit] if p.title and p.url)
+    ledger.record_action(
+        action="ofertas_actuales",
+        payload={"company": company},
+        result={"count": len(postings), "errores": errores},
     )
     return OfertasCuenta(postings=postings, errores=errores)

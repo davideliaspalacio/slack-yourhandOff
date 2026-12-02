@@ -276,3 +276,89 @@ def test_without_a_linkedin_id_the_employer_filter_accepts_the_linkedin_long_nam
     monkeypatch.setattr(jobs, "_scrape", scrape)
     result = jobs.ofertas_de_cuenta("Codelco")
     assert [p.title for p in result.postings] == ["Geólogo", "Geólogo"]
+
+
+# --- comprobar que una vacante sigue abierta (0046) ---
+
+
+def test_the_ids_of_a_posting_are_read_from_its_url():
+    assert jobs.id_linkedin("https://www.linkedin.com/jobs/view/growth-at-acme-4316288878") == (
+        "4316288878"
+    )
+    assert jobs.id_linkedin("https://www.linkedin.com/jobs/view/4489979554") == "4489979554"
+    assert jobs.id_linkedin("https://www.linkedin.com/company/acme") is None
+    assert jobs.jk_indeed("https://www.indeed.com/viewjob?jk=03D7141046acf234") == (
+        "03d7141046acf234"
+    )
+    assert jobs.jk_indeed("https://www.indeed.com/cmp/Acme") is None
+
+
+class _Respuesta:
+    def __init__(self, status_code, text=""):
+        self.status_code, self.text = status_code, text
+
+
+@pytest.mark.parametrize(
+    ("respuesta", "esperado"),
+    [
+        (_Respuesta(200, '<div class="top-card-layout">Growth Marketer</div>'), True),
+        (
+            _Respuesta(200, '<div class="top-card-layout">No longer accepting applications</div>'),
+            False,
+        ),
+        (_Respuesta(404), False),
+        (_Respuesta(429), None),
+        (_Respuesta(200, "<html>sign in</html>"), None),
+    ],
+)
+def test_a_linkedin_posting_says_whether_it_is_still_open(monkeypatch, respuesta, esperado):
+    monkeypatch.setattr(jobs, "_pedir", lambda url: respuesta)
+    assert jobs.linkedin_abierta("123456") is esperado
+
+
+def test_a_network_error_reading_linkedin_is_unknown_not_closed(monkeypatch):
+    def roto(url):
+        raise jobs.httpx.ConnectError("down")
+
+    monkeypatch.setattr(jobs, "_pedir", roto)
+    assert jobs.linkedin_abierta("123456") is None
+
+
+def test_todays_openings_keep_only_the_employer_and_say_which_board_failed(conn, monkeypatch):
+    llamadas = []
+
+    def scrape(**kwargs):
+        llamadas.append(kwargs)
+        if kwargs["site_name"] == ["indeed"]:
+            raise RuntimeError("403")
+        return _frame(
+            [
+                {"title": "SDR", "company": "Acme Inc.", "job_url": "https://li/1"},
+                {"title": "SDR", "company": "Acme Logistics", "job_url": "https://li/2"},
+                {"title": "", "company": "Acme", "job_url": "https://li/3"},
+            ]
+        )
+
+    monkeypatch.setattr(jobs, "_scrape", scrape)
+    resultado = jobs.ofertas_actuales("Acme")
+    assert [(p.title, p.url, p.site) for p in resultado.postings] == [
+        ("SDR", "https://li/1", "linkedin")
+    ]
+    assert len(resultado.errores) == 1 and resultado.errores[0].startswith("indeed:")
+
+
+def test_linkedin_is_tried_again_in_one_country_when_jobspy_trips(conn, monkeypatch):
+    lugares = []
+
+    def scrape(**kwargs):
+        if kwargs["site_name"] == ["linkedin"]:
+            lugares.append(kwargs["location"])
+            if kwargs["location"] == "Worldwide":
+                raise ValueError("Invalid country string: 'guyana'")
+        return _frame([{"title": "SDR", "company": "Acme", "job_url": "https://x/1"}])
+
+    monkeypatch.setattr(jobs, "_scrape", scrape)
+    resultado = jobs.ofertas_actuales("Acme")
+    assert lugares == ["Worldwide", "United States"]
+    assert resultado.errores == []
+    assert len(resultado.postings) == 2

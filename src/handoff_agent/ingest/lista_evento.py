@@ -20,12 +20,13 @@ no frena a las demás; la credencial caducada sí se propaga, porque la trata el
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 
 from .. import db
 from ..slack_client import SlackAuthFailed, SlackUnavailable, SlackUserNotFound
-from ..tools import hubspot
+from ..tools import hubspot, jobs, web
 from . import queue
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,14 @@ MAX_ERROR = 300
 # Cada cuánto se le pregunta a HubSpot quién es cliente. Son pocas llamadas, pero un
 # cliente no deja de serlo en una hora.
 HORAS_ENTRE_CRUCES_CRM = 6
+# Cada cuánto se vuelve a comprobar si las vacantes de alguien siguen abiertas: a diario
+# para quien tenía o tiene alguna, más despacio para el resto, y pronto si no se pudo
+# mirar (un board que limita hoy suele contestar en unas horas).
+HORAS_VACANTES_CON = 24
+HORAS_VACANTES_SIN = 72
+HORAS_VACANTES_REINTENTO = 6
+MAX_VACANTES_GUARDADAS = 8
+ABIERTAS, CERRADAS, NINGUNA, SIN_COMPROBAR = "abiertas", "cerradas", "ninguna", "sin_comprobar"
 MAX_FOTO = 500
 
 
@@ -229,6 +238,142 @@ def cruzar_crm(cliente=None) -> int:
                 cambios += 1
         db.execute("update listas_evento set crm_at = now() where id = %s", (lista["id"],))
     return cambios
+
+
+def _titulo_clave(texto: str | None) -> str:
+    return " ".join("".join(c if c.isalnum() else " " for c in (texto or "").lower()).split())
+
+
+def _es_latam(titulo: str, deslocalizables: list[str]) -> bool:
+    """Si el título de una vacante abierta es uno de los roles que el research juzgó
+    cubribles desde LATAM (el mismo título, o uno contenido en el otro)."""
+    clave = _titulo_clave(titulo)
+    if not clave:
+        return False
+    for rol in deslocalizables:
+        otra = _titulo_clave(rol)
+        if otra and (otra in clave or clave in otra):
+            return True
+    return False
+
+
+def _sitio(url: str) -> str:
+    return url.split("//", 1)[-1].split("/", 1)[0].lower().removeprefix("www.")
+
+
+def _comprobar(empresa: str, dossier: dict) -> tuple[str, list[dict]]:
+    """El estado de las vacantes de una empresa hoy, y las que se confirmaron abiertas.
+
+    Dos comprobaciones, y solo cuenta lo que alguna confirma:
+    1. Una búsqueda nueva en LinkedIn e Indeed (`jobs.ofertas_actuales`).
+    2. Cada enlace que guardó el research: una publicación de LinkedIn se abre y se lee
+       si sigue aceptando candidatos; una de Indeed tiene que seguir en la búsqueda; la
+       página de empleo de la empresa tiene que seguir nombrando el rol.
+    Sin ninguna abierta: `cerradas` si todo lo que había se pudo mirar, `sin_comprobar`
+    si algo no se dejó mirar (nunca se da por cerrado lo que no se vio)."""
+    contratacion = dossier.get("contratacion") if isinstance(dossier, dict) else None
+    contratacion = contratacion if isinstance(contratacion, dict) else {}
+    enlaces = [u for u in contratacion.get("fuentes") or [] if isinstance(u, str)][:8]
+    roles = [r for r in contratacion.get("roles") or [] if isinstance(r, str) and r.strip()]
+    latam = [r for r in contratacion.get("roles_deslocalizables") or [] if isinstance(r, str)]
+    vacantes = contratacion.get("vacantes_abiertas")
+    habia = (isinstance(vacantes, int) and not isinstance(vacantes, bool) and vacantes > 0) or bool(
+        roles
+    )
+
+    actuales = jobs.ofertas_actuales(empresa)
+    fallaron = {e.split(":", 1)[0] for e in actuales.errores}
+    abiertas: dict[str, dict] = {}
+
+    def anotar(titulo: str, url: str) -> None:
+        if url and url not in abiertas and len(abiertas) < MAX_VACANTES_GUARDADAS:
+            abiertas[url] = {
+                "titulo": " ".join(titulo.split())[:160] or "Open role",
+                "url": url[:600],
+                "sitio": _sitio(url)[:80],
+                "latam": _es_latam(titulo, latam),
+            }
+
+    for oferta in actuales.postings:
+        anotar(oferta.title, oferta.url)
+    en_busqueda = {jobs.jk_indeed(u) for u in abiertas} | {jobs.id_linkedin(u) for u in abiertas}
+
+    sin_mirar = False
+    for url in enlaces:
+        li, jk = jobs.id_linkedin(url), jobs.jk_indeed(url)
+        if li:
+            if li in en_busqueda:
+                continue
+            estado = jobs.linkedin_abierta(li)
+            if estado is None:
+                sin_mirar = True
+            elif estado:
+                anotar(roles[0] if len(roles) == 1 else "Open role", url)
+        elif jk:
+            # Indeed no deja abrir la ficha: vale la búsqueda, si es que contestó.
+            if jk not in en_busqueda and "indeed" in fallaron:
+                sin_mirar = True
+        elif roles:
+            # La página de empleo de la empresa: el rol tiene que seguir nombrado en ella.
+            try:
+                texto = _titulo_clave(web.leer_sitio(url, max_chars=40_000).text)
+            except Exception:  # noqa: BLE001 - una página que no se deja leer no dice nada
+                sin_mirar = True
+                continue
+            for rol in roles:
+                if _titulo_clave(rol) and _titulo_clave(rol) in texto:
+                    anotar(rol, f"{url}#{len(abiertas)}" if url in abiertas else url)
+        else:
+            sin_mirar = True  # una página sin roles con nombre: no hay qué buscar en ella
+
+    if abiertas:
+        return ABIERTAS, list(abiertas.values())
+    if sin_mirar or (fallaron and habia) or len(fallaron) >= 2:
+        return SIN_COMPROBAR, []
+    return (CERRADAS if habia else NINGUNA), []
+
+
+def comprobar_vacantes(maximo: int = 1) -> int:
+    """Comprueba las vacantes de los asistentes a los que les toca. Devuelve cuántos.
+
+    Primero quien nunca se comprobó y tenía vacantes en su dossier, luego por puntos:
+    lo que más pesa en el ranking es lo primero que tiene que ser verdad. Pocos por
+    pasada (cada uno son dos búsquedas en boards que limitan). No usa el modelo ni
+    cuesta dinero, y nunca lanza: un fallo deja a la persona para la pasada siguiente."""
+    candidatos = db.fetch_all(
+        """
+        select v.lista_id, v.slack_user_id, v.empresa, d.content
+          from lista_asistentes_vista v
+          join listas_evento l on l.id = v.lista_id and l.activa
+          join lateral (
+                select content from dossiers where prospect_id = v.prospect_id
+                 order by version desc limit 1) d on true
+         where v.empresa is not null and btrim(v.empresa) <> ''
+           and v.tipo in ('prospecto', 'cliente')
+           and (v.vacantes_at is null or v.vacantes_at < now() - make_interval(hours =>
+                case when v.vacantes_estado = 'sin_comprobar' then %s
+                     when v.vacantes_estado = 'abiertas' or coalesce(v.vacantes_abiertas, 0) > 0
+                     then %s else %s end))
+         order by (v.vacantes_at is null and coalesce(v.vacantes_abiertas, 0) > 0) desc,
+                  (v.vacantes_at is null) desc, v.puntos desc, v.vacantes_at nulls first
+         limit %s
+        """,
+        (HORAS_VACANTES_REINTENTO, HORAS_VACANTES_CON, HORAS_VACANTES_SIN, maximo),
+    )
+    hechos = 0
+    for fila in candidatos:
+        try:
+            estado, abiertas = _comprobar(fila["empresa"], fila["content"])
+        except Exception:
+            logger.exception("listas de evento: no se pudieron comprobar las vacantes")
+            estado, abiertas = SIN_COMPROBAR, []
+        db.execute(
+            "update lista_asistentes set vacantes_estado = %s, vacantes_ok = %s, "
+            "vacantes_at = now() where lista_id = %s and slack_user_id = %s",
+            (estado, json.dumps(abiertas), fila["lista_id"], fila["slack_user_id"]),
+        )
+        hechos += 1
+    return hechos
 
 
 def sincronizar(reader) -> Resultado:
