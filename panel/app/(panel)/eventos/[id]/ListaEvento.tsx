@@ -13,6 +13,7 @@ import {
 } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
+import { EnHubspot, type Hubspot } from "./EnHubspot";
 
 type Filtro = "top" | "clientes" | "conocidos" | "todos" | "pendientes" | "hablados" | "aparte"
   | "debo";
@@ -29,7 +30,8 @@ const FILTRO_DEBO: [Filtro, string] = ["debo", "I owe a reply"];
 // apuntar se pintan al momento y se confirman después; si el servidor dice que no, se
 // deshace y se enseña el error.
 export function ListaEvento(
-  { listaId, asistentes, notas, fotos, dms, publicaciones, teamId }: {
+  { listaId, asistentes, notas, fotos, dms, publicaciones, teamId, hubspot = null }: {
+    hubspot?: Hubspot | null;
     listaId: string; asistentes: Asistente[]; notas: Nota[]; fotos: Record<string, string>;
     // Lo que cada uno escribió en el club, por persona. null: no se pudo leer.
     publicaciones: Record<string, Publicacion[]> | null; teamId: string | null;
@@ -175,7 +177,7 @@ export function ListaEvento(
           <Persona
             acierto={terminos.length ? fragmento(texto, terminos) : null}
             key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
-            foto={fotos[a.slack_user_id] ?? null}
+            foto={fotos[a.slack_user_id] ?? null} hubspot={hubspot}
             publicaciones={publicaciones && (publicaciones[a.slack_user_id] ?? [])}
             teamId={teamId}
             verDms={dms != null} dm={dms?.[a.slack_user_id] ?? null}
@@ -244,12 +246,12 @@ function Mensaje({ p, teamId }: { p: Publicacion; teamId: string | null }) {
 }
 
 function Persona({
-  a, puesto, hablado, foto, verDms, dm, publicaciones, teamId, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo,
+  a, puesto, hablado, foto, hubspot, verDms, dm, publicaciones, teamId, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo,
   alApuntar,
 }: {
   acierto: Campo | null;
   a: Asistente; puesto: number | null; hablado: boolean; foto: string | null; notas: Nota[];
-  verDms: boolean; dm: Dm | null;
+  verDms: boolean; dm: Dm | null; hubspot: Hubspot | null;
   publicaciones: Publicacion[] | null; teamId: string | null;
   abierto: boolean;
   alAbrir: () => void; alMarcar: (valor: boolean) => void;
@@ -431,6 +433,9 @@ function Persona({
               {hablado ? "Undo talked" : "Mark as talked"}
             </button>
           </div>
+          {hubspot && (
+            <EnHubspot hubspot={hubspot} usuario={a.slack_user_id} hablado={hablado} notas={notas} />
+          )}
           <p className="muted tipo">
             {a.tipo === "prospecto"
               ? <>Not a prospect?{" "}

@@ -6,7 +6,35 @@ import {
 } from "@/lib/evento";
 import { canalLabel, hace } from "@/lib/format";
 import { SinAcceso } from "../../SinAcceso";
+import type { EstadoHubspot, Hubspot } from "./EnHubspot";
 import { ListaEvento } from "./ListaEvento";
+
+type FilaHubspot = {
+  slack_user_id: string; hubspot_estado: EstadoHubspot["estado"]; hubspot_at: string | null;
+  hubspot_error: string | null; hubspot_contact_id: string | null;
+  hubspot_encuentro_at: string | null; hubspot_encuentro_note_id: string | null;
+};
+type NotaSinEscribir = { id: string; slack_user_id: string; hubspot_at: string | null };
+
+// El mismo rato que espera el worker (crm/hubspot_evento.py) antes de dar por perdida
+// una reserva: una nota reservada hace más y sin id ya no se va a escribir sola.
+const MINUTOS_SIN_CONFIRMAR = 15;
+const reservadaHaceRato = (iso: string | null) =>
+  iso != null && Date.now() - new Date(iso).getTime() > MINUTOS_SIN_CONFIRMAR * 60000;
+
+// PostgREST corta cada respuesta en 1000 filas: se pide por páginas hasta que una viene
+// corta. null si alguna página falla.
+async function todas<T>(
+  pagina: (desde: number, hasta: number) => PromiseLike<{ data: unknown; error: unknown }>,
+): Promise<T[] | null> {
+  const filas: T[] = [];
+  for (let desde = 0; ; desde += 1000) {
+    const { data, error } = await pagina(desde, desde + 999);
+    if (error || !Array.isArray(data)) return null;
+    filas.push(...(data as T[]));
+    if (data.length < 1000) return filas;
+  }
+}
 
 export default async function Evento(props: PageProps<"/eventos/[id]">) {
   const { id } = await props.params;
@@ -65,6 +93,52 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
   const equipo = ajuste.get("founders_club_team_id");
   const teamId = ajuste.get("enlace_app_activo") !== false && typeof equipo === "string"
     ? equipo : null;
+  // El estado en HubSpot (0050) también vive en las tablas, no en la vista. Si alguna
+  // de estas lecturas falla, la línea de HubSpot no sale: mejor nada que algo falso.
+  const enHubspot = await todas<FilaHubspot>((desde, hasta) => supabase.from("lista_asistentes")
+    .select("slack_user_id, hubspot_estado, hubspot_at, hubspot_error, hubspot_contact_id, "
+      + "hubspot_encuentro_at, hubspot_encuentro_note_id")
+    .eq("lista_id", id)
+    .or("hubspot_estado.not.is.null,hubspot_error.not.is.null,hubspot_encuentro_at.not.is.null")
+    .order("slack_user_id").range(desde, hasta));
+  // Las notas que AÚN no están en HubSpot, que son pocas; las ya escritas no se piden.
+  const sinEscribir = await todas<NotaSinEscribir>((desde, hasta) => supabase.from("lista_notas")
+    .select("id, slack_user_id, hubspot_at").eq("lista_id", id).is("hubspot_note_id", null)
+    .order("id").range(desde, hasta));
+  const { data: interruptores } = await supabase.from("config")
+    .select("key, value").in("key", ["hubspot_activo", "hubspot_evento_activo", "kill_switch"]);
+  let hubspot: Hubspot | null = null;
+  if (enHubspot && sinEscribir && interruptores) {
+    const valor = (clave: string) => interruptores.find((c) => c.key === clave)?.value;
+    // Reservada hace rato y sin id: se mandó (o el worker murió a medias) y no se sabe
+    // si llegó. El worker no la reintenta, así que hay que decirlo.
+    const dudosas = new Set(
+      sinEscribir.filter((n) => reservadaHaceRato(n.hubspot_at)).map((n) => n.slack_user_id),
+    );
+    hubspot = {
+      apagado: valor("hubspot_activo") !== true ? "hubspot"
+        : valor("hubspot_evento_activo") === false ? "evento"
+        : valor("kill_switch") === true ? "pausa" : null,
+      personas: {},
+      pendientes: sinEscribir.map((n) => n.id),
+    };
+    for (const f of enHubspot) {
+      hubspot.personas[f.slack_user_id] = {
+        estado: f.hubspot_estado, at: f.hubspot_at, error: f.hubspot_error,
+        contacto: Boolean(f.hubspot_contact_id),
+        encuentro: Boolean(f.hubspot_encuentro_note_id),
+        sinConfirmar: f.hubspot_estado === "sin_confirmar" || dudosas.has(f.slack_user_id)
+          || (!f.hubspot_encuentro_note_id && reservadaHaceRato(f.hubspot_encuentro_at)),
+      };
+    }
+    // Una nota dudosa de alguien que aún no tiene fila de estado también se enseña.
+    for (const usuario of dudosas) {
+      hubspot.personas[usuario] ??= {
+        estado: null, at: null, error: null, contacto: false, encuentro: false,
+        sinConfirmar: true,
+      };
+    }
+  }
   const { data: canal } = await supabase.from("canales")
     .select("nombre").eq("channel_id", lista.slack_channel_id).maybeSingle();
 
@@ -89,6 +163,7 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
         dms={dms}
         publicaciones={posts && publicacionesPorPersona(posts)}
         teamId={teamId}
+        hubspot={hubspot}
       />
     </>
   );
