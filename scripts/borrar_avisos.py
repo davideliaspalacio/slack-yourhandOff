@@ -10,8 +10,10 @@ exacto del mensaje que Slack devolvió (`eventos_canal.aviso_ts`), así que esto
 esos y solo esos. No puede llevarse por delante una tarjeta de un lead ni un mensaje de
 una persona.
 
-Dónde borra: en el canal de Handoff (`HANDOFF_SLACK_CHANNEL_ID`), con el token del bot
-de Handoff. El Founders Club no entra aquí de ninguna forma: ese token no vale en ese
+Dónde borra: en el canal del Slack de Handoff donde quedó cada aviso -- el que se guardó
+al publicarlo (0051: puede ser el de introducciones o el de mensajes directos) o, en los
+anteriores, el principal (`HANDOFF_SLACK_CHANNEL_ID`) --, con el token del bot de
+Handoff. El Founders Club no entra aquí de ninguna forma: ese token no vale en ese
 workspace, y el lector del club no tiene un solo método de escritura.
 
 En ensayo por omisión. Con `--aplicar` borra de verdad, y eso no se deshace.
@@ -27,13 +29,15 @@ from slack_sdk.errors import SlackApiError
 
 from handoff_agent import db
 from handoff_agent.config import load_settings
+from handoff_agent.delivery import slack_writer
 
 
 def avisos(tipo: str | None) -> list[dict]:
     """Los avisos publicados de los que se guardó el identificador del mensaje."""
     return db.fetch_all(
         """
-        select e.id::text as id, e.tipo, e.aviso_ts, e.channel_id, e.ts,
+        select e.id::text as id, e.tipo, e.aviso_ts, e.aviso_channel_id as aviso_canal,
+               e.channel_id, e.ts,
                coalesce(p.full_name, e.slack_user_id, '?') as quien
           from eventos_canal e
           left join prospects p on p.id = e.prospect_id
@@ -56,6 +60,7 @@ def mensajes_de_seguimiento() -> list[dict]:
         """
         select id::text as id,
                payload->>'ts' as aviso_ts,
+               payload->>'canal' as aviso_canal,
                'seguimiento ' || coalesce(payload->>'tipo', '?') as tipo,
                '' as quien
           from agent_actions
@@ -85,7 +90,15 @@ def de_enlace(url: str) -> dict:
             "Se saca con clic derecho en el mensaje -> Copiar el enlace."
         )
     canal, segundos, micros = m.groups()
-    return {"id": None, "tipo": "enlace", "quien": canal, "aviso_ts": f"{segundos}.{micros}"}
+    return {
+        "id": None,
+        "tipo": "enlace",
+        "quien": canal,
+        "aviso_ts": f"{segundos}.{micros}",
+        # El canal del propio enlace (0051): el mensaje puede estar en el canal de
+        # introducciones o en el de mensajes directos, no solo en el principal.
+        "aviso_canal": canal if canal[0] in "CG" else None,
+    }
 
 
 def main() -> None:
@@ -123,9 +136,11 @@ def main() -> None:
         print("No hay avisos publicados con identificador guardado. Nada que borrar.")
         return
 
-    print(f"Canal de destino: {settings.handoff_channel_id}\n")
+    print(f"Canal principal: {settings.handoff_channel_id}\n")
     for a in lista:
-        print(f"  {a['aviso_ts']:<20} {a['tipo']:<13} {a['quien'][:40]}")
+        # Donde quedó el aviso; los anteriores a 0051 no lo guardaban: el principal.
+        a["aviso_canal"] = a.get("aviso_canal") or settings.handoff_channel_id
+        print(f"  {a['aviso_canal']:<13} {a['aviso_ts']:<20} {a['tipo']:<13} {a['quien'][:40]}")
     print(f"\n{len(lista)} mensaje(s).")
 
     if not args.aplicar:
@@ -137,7 +152,14 @@ def main() -> None:
     borrados = 0
     for a in lista:
         try:
-            cliente.chat_delete(channel=settings.handoff_channel_id, ts=a["aviso_ts"])
+            # El canal sale de la base o de un enlace pegado: pasa por la misma guarda
+            # que cualquier escritura. Nunca se toca un canal del Founders Club.
+            slack_writer._guard_target_channel(a["aviso_canal"], settings)
+        except slack_writer.SlackWriteRefused as exc:
+            print(f"  {a['aviso_ts']}: no se toca -> {exc}")
+            continue
+        try:
+            cliente.chat_delete(channel=a["aviso_canal"], ts=a["aviso_ts"])
         except SlackApiError as exc:
             error = exc.response.get("error", "")
             if error == "message_not_found":

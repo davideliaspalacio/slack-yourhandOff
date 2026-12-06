@@ -27,6 +27,7 @@ TITLES = {
     "ciclo_fallido": "A worker cycle failed and will be retried",
     "tareas_recuperadas": "Research jobs left hanging were put back in the queue",
     "unipile_pausado": "LinkedIn lookups are paused — turn them back on in Settings",
+    "canal_destino": "A destination channel cannot be reached — using the main channel",
 }
 
 

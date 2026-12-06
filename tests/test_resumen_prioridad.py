@@ -476,6 +476,16 @@ def test_an_introduction_nobody_greeted_is_for_today(reader, slack):
     )
 
 
+def test_with_an_introductions_channel_the_section_leaves_the_brief(reader, slack):
+    """0051: entonces tiene su propio resumen, en ese canal (`resumen_saludos.py`). Sin
+    el canal -- todos los demás tests de este fichero -- la sección sigue aquí."""
+    ajuste("canal_introducciones", "C0HELLOS99")
+    presentacion(reader)
+    assert resumen_prioridad.pendientes(reader=reader) == []
+    assert resumen_prioridad.publicar(reader=reader) == 0
+    assert slack == []
+
+
 def test_an_introduction_he_reacted_to_is_done(reader, slack):
     presentacion(reader, reactions=[{"name": "wave", "users": [OWNER]}])
     assert resumen_prioridad.publicar(reader=reader) == 0

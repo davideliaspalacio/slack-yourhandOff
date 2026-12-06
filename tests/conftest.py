@@ -39,6 +39,7 @@ TABLES_TO_CLEAN = [
     "listas_evento",
     "resumenes_prioridad",
     "resumen_lineas_cerradas",
+    "resumenes_saludos",
     "reportes_contratando_lineas",
     "reportes_contratando",
     "deliveries",

@@ -53,7 +53,14 @@ from starlette.routing import Route
 
 from .. import chat_envio, db, ledger
 from ..config import Settings, load_settings
-from ..delivery import acciones_linea, card, prioridad, seguimiento_canal, slack_writer
+from ..delivery import (
+    acciones_linea,
+    card,
+    destinos,
+    prioridad,
+    seguimiento_canal,
+    slack_writer,
+)
 from ..delivery.card import _escape_mrkdwn
 from ..ingest import queue
 from ..mcp_remoto import mcp as mcp_remoto
@@ -160,10 +167,21 @@ def _parse_payload(body: bytes) -> dict | None:
 
 def _channel_allowed(channel_id: str | None, settings: Settings) -> bool:
     """Comparación normalizada, igual que `slack_writer._guard_target_channel`:
-    solo el canal de Handoff configurado, nunca ningún otro."""
+    solo el canal de Handoff configurado y, desde 0051, los dos destinos de Settings
+    (`canal_introducciones`, `canal_dms`) que el escritor daría por buenos. Ningún otro.
+
+    Los destinos se leen de la base solo si el clic no viene del canal principal, y si
+    la base no contesta se rechaza: ante la duda, no se acepta un canal."""
     if not channel_id or not settings.handoff_channel_id:
         return False
-    return channel_id.strip().upper() == settings.handoff_channel_id.strip().upper()
+    canal = channel_id.strip().upper()
+    if canal == settings.handoff_channel_id.strip().upper():
+        return True
+    try:
+        return canal in destinos.aceptados()
+    except Exception:
+        logger.exception("acciones: no se pudieron leer los canales de destino")
+        return False
 
 
 def _mention(user: dict) -> str:

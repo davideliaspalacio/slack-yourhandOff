@@ -27,6 +27,10 @@ message") y, antes de publicar, a quien escribió se le asegura ficha y nombre
 (`signals/ficha.py`): sin ficha no habría id para los botones, y sin nombre el aviso
 enseñaba un código de usuario de Slack.
 
+Desde 0051 la presentación puede ir a su propio canal del Slack de Handoff
+(`canal_introducciones`), salvo la que trae señal de posible cliente, que se queda en el
+principal; lo decide `delivery/destinos.py`. La mención va siempre al principal.
+
 Lo que sí comparten con las alertas de `signals/alertas.py`:
 
 - Se reserva antes de publicar, para que un segundo worker o un reintento no dupliquen.
@@ -52,7 +56,7 @@ from zoneinfo import ZoneInfo
 
 from .. import db, db_config, ledger
 from ..config import load_settings
-from ..delivery import card, enlace_app, linkedin, prioridad, saludo, slack_writer
+from ..delivery import card, destinos, enlace_app, linkedin, prioridad, saludo, slack_writer
 from ..slack_client import SlackUnavailable
 from . import ficha, procesar
 
@@ -457,6 +461,10 @@ def _publicar_tipo(tipo: str, reader, ahora: datetime) -> int:
         return 0
     publicados = 0
     for pendiente in _pendientes(tipo, cupo):
+        if tipo == PRESENTACION and destinos.esperar_senal(pendiente["id"], ahora):
+            # Con canal de introducciones (0051): unos minutos, a que el detector diga
+            # si trae señal de posible cliente. Sale en una pasada siguiente.
+            continue
         # Antes de reservar: quien escribió tiene que tener ficha (para los botones) y,
         # si Slack lo da, nombre. No lanza.
         fila = _con_ficha(pendiente, reader)
@@ -469,13 +477,27 @@ def _publicar_tipo(tipo: str, reader, ahora: datetime) -> int:
             # El montaje también va dentro del `try`: si algo falla al construir el
             # aviso, la reserva se libera igual que si fallara Slack.
             bloques, resumen = _AVISOS[tipo](fila, reader)
-            _, ts = slack_writer.post_card(bloques, resumen)
+            # Una presentación va al canal de introducciones si lo hay (0051), salvo
+            # que traiga señal de posible cliente; una mención, siempre al principal.
+            destino = (
+                destinos.de_presentacion(
+                    fila.get("prospect_id"),
+                    fila.get("slack_user_id"),
+                    (fila["channel_id"], fila["ts"]),
+                )
+                if tipo == PRESENTACION
+                else None
+            )
+            canal, ts = slack_writer.post_card(bloques, resumen, **destinos.hacia(destino))
         except Exception as exc:
             logger.exception("evento %s: no se pudo publicar", fila["id"])
             _liberar(fila["id"], f"{type(exc).__name__}: {exc}")
             ledger.record_action(ACCION_FALLIDO, {"tipo": tipo, "motivo": type(exc).__name__})
             continue
-        db.execute("update eventos_canal set aviso_ts = %s where id = %s", (ts, fila["id"]))
+        db.execute(
+            "update eventos_canal set aviso_ts = %s, aviso_channel_id = %s where id = %s",
+            (ts, canal, fila["id"]),
+        )
         ledger.record_action(ACCION_PUBLICADO, {"tipo": tipo, "canal": fila["channel_id"]})
         publicados += 1
     return publicados

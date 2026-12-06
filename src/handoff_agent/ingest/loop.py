@@ -37,6 +37,7 @@ from ..delivery import (
     reporte_contratando,
     resumen_evento,
     resumen_prioridad,
+    resumen_saludos,
     seguimiento,
 )
 from ..research.worker import SYSTEM_STOPS
@@ -397,6 +398,19 @@ def _resumen_del_dia(reader=None) -> None:
         logger.info("resumen del día: %d línea(s) por prioridad", lineas)
 
 
+def _resumen_saludos(reader=None) -> None:
+    """El resumen diario de a quién falta saludar (0051), en el canal de las
+    introducciones. `publicar` solo hace algo a partir de su hora y una vez al día, y no
+    lanza; esta guarda es la segunda línea."""
+    try:
+        personas = resumen_saludos.publicar(reader=reader)
+    except Exception:
+        logger.exception("resumen de saludos fallido; se reintenta en la pasada siguiente")
+        return
+    if personas:
+        logger.info("resumen de saludos: %d persona(s) sin saludar", personas)
+
+
 def _reporte_contratando() -> None:
     """El reporte semanal de empresas contratando (0040): las fichas cuya única prueba
     son vacantes publicadas, que ya no salen como tarjeta. Se mira en la misma pasada
@@ -524,6 +538,7 @@ def run_loop(
                 # se comprueban contra Slack antes de avisar. Solo lee.
                 _avisos_seguimiento(reader)
                 _resumen_del_dia(reader)
+                _resumen_saludos(reader)
                 _reporte_contratando()
                 _resumen_evento()
 

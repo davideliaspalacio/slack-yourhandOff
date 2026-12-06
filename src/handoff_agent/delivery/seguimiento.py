@@ -65,6 +65,13 @@ el tope mensual, el tope de líneas (`seguimiento_max_por_resumen`) y un único
 resumen al día (contado en `zona_horaria`, igual que el SMS y las alertas).
 A un descartado no se le avisa nunca.
 
+Desde 0051, con `canal_dms` configurado, los casos que salen de sus mensajes directos
+(todos menos las menciones y los hilos) se publican en ese canal privado, en su propio
+mensaje; las menciones y los hilos siguen en el canal principal. Vale para el aviso
+inmediato y para el resumen. Con la clave vacía todo va junto, como siempre. Si el canal
+privado no admite el mensaje, lo suyo no se publica en ningún otro sitio: los casos
+quedan sin marcar (y sin gastar cupo) y vuelven cuando el canal se arregle.
+
 El día se "gasta" antes de publicar, igual que en `delivery/aviso_lector.py`:
 si Slack falla, se pierde el resumen de hoy en vez de reintentarlo en cada
 vuelta del bucle. Los casos no se marcan como avisados, así que mañana salen
@@ -83,6 +90,7 @@ from ..config import load_settings
 from . import (
     acciones_linea,
     card,
+    destinos,
     enlace_app,
     prioridad,
     seguimiento_canal,
@@ -955,6 +963,20 @@ def _liberar(tanda: list[Caso]) -> None:
             logger.exception("seguimiento: no se pudo liberar la reserva de un caso de canal")
 
 
+def _por_destino(lista: list[Caso]) -> list[tuple[str | None, list[Caso]]]:
+    """La lista repartida por canal de destino (0051): lo que sale de sus mensajes
+    directos, al canal privado (`canal_dms`); las menciones y los hilos, al principal
+    (None). Sin `canal_dms`, una sola parte con todo, en el canal de siempre."""
+    canal_dms = destinos.dms()
+    if canal_dms is None:
+        return [(None, lista)] if lista else []
+    partes = [
+        (canal_dms, [caso for caso in lista if caso.canal is None]),
+        (None, [caso for caso in lista if caso.canal is not None]),
+    ]
+    return [(destino, parte) for destino, parte in partes if parte]
+
+
 def _avisar(now: datetime | None, reader=None) -> int:
     ahora = now or datetime.now(UTC)
     if not db_config.value("seguimiento_activo", True):
@@ -989,29 +1011,50 @@ def _avisar(now: datetime | None, reader=None) -> int:
     # número de mensajes nunca puede pasarse de él. Si una tanda falla, se para: el resto
     # sale en la pasada siguiente, sin marcar.
     publicados = 0
-    for inicio in range(0, len(lista), MAX_CASOS_POR_AVISO):
-        tanda = _reservados(lista[inicio : inicio + MAX_CASOS_POR_AVISO], ahora)
+    tandas = [
+        (destino, parte[inicio : inicio + MAX_CASOS_POR_AVISO])
+        for destino, parte in _por_destino(lista)
+        for inicio in range(0, len(parte), MAX_CASOS_POR_AVISO)
+    ]
+    # El único destino que no es el principal es el canal privado de los DMs.
+    privado_caido = False
+    for destino, candidatos in tandas:
+        privado = destino is not None
+        if privado and privado_caido:
+            continue
+        tanda = _reservados(candidatos, ahora)
         if not tanda:
             continue
-        _registrar(
-            ACCION_AVISO,
-            {
-                "casos": len(tanda),
-                "tipos": [c.tipo for c in tanda],
-                "sugerencias": sum(1 for c in tanda if c.dm_id in sugeridas),
-            },
-        )
+        apunte = {
+            "casos": len(tanda),
+            "tipos": [c.tipo for c in tanda],
+            "sugerencias": sum(1 for c in tanda if c.dm_id in sugeridas),
+        }
+        if not privado:
+            _registrar(ACCION_AVISO, apunte)
         try:
             nivel = _nivel(tanda)
             canal, ts = slack_writer.post_card(
                 bloques_aviso(tanda, sugeridas, nivel),
                 prioridad.resumen(resumen_texto(tanda), nivel),
+                **destinos.hacia(destino, privado=privado),
             )
+        except slack_writer.DestinoNoDisponible:
+            # El canal privado no admite mensajes y lo de sus DMs no sale en ningún otro
+            # sitio. El escritor ya avisó. Sin marcar ni gastar cupo: vuelve cuando el
+            # canal se arregle, y lo que no es privado sigue saliendo.
+            logger.warning("seguimiento: el canal privado no admite mensajes; sus avisos esperan")
+            privado_caido = True
+            continue
         except Exception as exc:
             logger.exception("seguimiento: no se pudo publicar el aviso")
             _registrar(ACCION_FALLIDO, {"motivo": f"{type(exc).__name__}: {exc}"})
             _liberar(tanda)
             break
+        if privado:
+            # En el canal privado el cupo se apunta al salir: un canal mal puesto no
+            # puede gastarle el día a lo demás. Los casos quedan marcados igualmente.
+            _registrar(ACCION_AVISO, apunte)
         _registrar(ACCION_MENSAJE, {"tipo": "aviso", "canal": canal, "ts": ts})
         _marcar_avisados(tanda, ahora)
         publicados += len(tanda)
@@ -1058,19 +1101,24 @@ def _publicar(now: datetime | None, reader=None) -> int:
         return 0
 
     _registrar(ACCION_RESUMEN, {"casos": len(lista), "tipos": [c.tipo for c in lista]})
-    try:
-        nivel = _nivel(lista)
-        canal, ts = slack_writer.post_card(
-            bloques(lista, nivel=nivel, con_menus=True),
-            prioridad.resumen(resumen_texto(lista), nivel),
-        )
-    except Exception as exc:
-        logger.exception("seguimiento: no se pudo publicar el resumen")
-        _registrar(ACCION_FALLIDO, {"motivo": f"{type(exc).__name__}: {exc}"})
-        return 0
-    _registrar(ACCION_MENSAJE, {"tipo": "resumen", "canal": canal, "ts": ts})
-    _marcar(lista)
-    return len(lista)
+    # Un mensaje por destino (0051): con `canal_dms` vacío, uno solo, como siempre.
+    publicados = 0
+    for destino, parte in _por_destino(lista):
+        try:
+            nivel = _nivel(parte)
+            canal, ts = slack_writer.post_card(
+                bloques(parte, nivel=nivel, con_menus=True),
+                prioridad.resumen(resumen_texto(parte), nivel),
+                **destinos.hacia(destino, privado=destino is not None),
+            )
+        except Exception as exc:
+            logger.exception("seguimiento: no se pudo publicar el resumen")
+            _registrar(ACCION_FALLIDO, {"motivo": f"{type(exc).__name__}: {exc}"})
+            continue
+        _registrar(ACCION_MENSAJE, {"tipo": "resumen", "canal": canal, "ts": ts})
+        _marcar(parte)
+        publicados += len(parte)
+    return publicados
 
 
 def publicar_resumen(now: datetime | None = None, reader=None) -> int:

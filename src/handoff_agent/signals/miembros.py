@@ -34,7 +34,9 @@ Lo que comparte con el resto de avisos:
 - Lo que no salió en dos días ya no sale: "nuevo" deja de ser verdad.
 - Nada de esto puede propagarse: avisar es un extra y no puede tumbar el bucle.
 
-El agente no le escribe a nadie: el aviso va al Slack de Handoff.
+El agente no le escribe a nadie: el aviso va al Slack de Handoff. Desde 0051, al canal
+de introducciones (`canal_introducciones`) si está configurado, salvo quien el research
+ya da por señal alta, que se queda en el principal (`delivery/destinos.py`).
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ from zoneinfo import ZoneInfo
 
 from .. import canales, db, db_config, ledger
 from ..config import load_settings
-from ..delivery import bands, card, linkedin, prioridad, slack_writer
+from ..delivery import bands, card, destinos, linkedin, prioridad, slack_writer
 from . import eventos, ficha
 
 logger = logging.getLogger(__name__)
@@ -310,13 +312,19 @@ def _publicar(ahora: datetime, reader) -> int:
             # aviso, la reserva se libera igual que si fallara Slack.
             dossier = eventos.dossier_de(fila.get("prospect_id"))
             bloques, resumen = _aviso(fila, nombre, empresa, dossier, _nivel(dossier))
-            _, ts = slack_writer.post_card(bloques, resumen)
+            # Al canal de introducciones si lo hay (0051), salvo que el research ya
+            # diga que es señal alta: esa bienvenida se queda en el principal.
+            destino = destinos.de_presentacion(fila.get("prospect_id"), fila["slack_user_id"])
+            canal, ts = slack_writer.post_card(bloques, resumen, **destinos.hacia(destino))
         except Exception as exc:
             logger.exception("miembro nuevo %s: no se pudo publicar", fila["slack_user_id"])
             _liberar(fila["id"], f"{type(exc).__name__}: {exc}")
             ledger.record_action(ACCION_FALLIDO, {"motivo": type(exc).__name__})
             continue
-        db.execute("update miembros_nuevos set aviso_ts = %s where id = %s", (ts, fila["id"]))
+        db.execute(
+            "update miembros_nuevos set aviso_ts = %s, aviso_channel_id = %s where id = %s",
+            (ts, canal, fila["id"]),
+        )
         ledger.record_action(
             ACCION_PUBLICADO,
             {"canal": fila["channel_id"], "con_dossier": bool(dossier)},

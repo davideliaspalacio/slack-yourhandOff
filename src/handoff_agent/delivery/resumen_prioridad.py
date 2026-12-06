@@ -58,6 +58,18 @@ con las mismas líneas y marcados como avisados con la misma función (`seguimie
 Apagado, vuelve el de siempre, sin tocar nada más. El día del cambio no hay dos: si
 "FOLLOW-UPS" ya salió hoy, este espera a mañana.
 
+Dos cosas que pueden salir de aquí (0051)
+----------------------------------------
+
+- Con `canal_introducciones` configurado, las presentaciones sin saludar no van en este
+  mensaje: tienen su propio resumen (`resumen_saludos.py`) en ese canal. Con la clave
+  vacía siguen aquí, como siempre.
+- Con `canal_dms` configurado, las líneas que salen de sus mensajes directos (los casos
+  del seguimiento que no son de canal) van en un segundo mensaje, con la misma forma, en
+  ese canal privado y solo ahí: si no se puede publicar en él, no salen en ningún otro
+  sitio y vuelven mañana. El tope por nivel sigue contando las dos partes juntas, y la
+  reserva del día es una sola.
+
 Sin duplicar y sin insistir
 ---------------------------
 
@@ -79,7 +91,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -90,6 +102,7 @@ from . import (
     alerta_card,
     aviso_lector,
     bands,
+    destinos,
     enlace_app,
     prioridad,
     seguimiento,
@@ -114,6 +127,9 @@ ACCION_PARADA = "resumen_prioridad_parada"
 
 CABECERA = "🧭 *DAILY BRIEF · what to handle first*"
 PIE = acciones_linea.PIE
+# La parte de los mensajes directos, cuando va aparte en su canal privado (0051).
+CABECERA_DMS = "🧭 *DAILY BRIEF · your direct messages*"
+PIE_DMS = "Only in this private channel. A conversation drops off once you answer it."
 
 # Valores por omisión, los mismos que la migración 0039 deja en config.
 HORA = 8
@@ -488,7 +504,11 @@ def pendientes(now: datetime | None = None, reader=None) -> list[Item]:
         ("credencial", _credencial),
         ("personas", lambda: _personas(ahora)),
         ("seguimiento", lambda: _seguimientos(ahora, reader)),
-        ("presentaciones", lambda: _presentaciones(ahora, reader, tope)),
+        # Con canal de introducciones (0051) tienen su resumen aparte, en ese canal.
+        (
+            "presentaciones",
+            lambda: [] if destinos.introducciones() else _presentaciones(ahora, reader, tope),
+        ),
     )
     items: list[Item] = []
     for nombre, fuente in fuentes:
@@ -638,6 +658,117 @@ def _reservar(dia: date) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------------
+# La parte de los mensajes directos, en su canal privado (0051)
+# ---------------------------------------------------------------------------------
+
+
+def es_de_dms(item: Item) -> bool:
+    """Si la línea sale de sus mensajes directos: un caso del seguimiento que no es de
+    canal (le contestaron, no le contestan, alguien sin ficha le escribió, o marcó
+    contactado y no hay conversación). Las menciones y los hilos son de canales."""
+    return item.caso is not None and item.caso.canal is None
+
+
+def _repartir(grupos: list[Grupo], items: list[Item]) -> tuple[list[Grupo], list[Grupo]]:
+    """(lo que va al canal principal, lo que va al canal privado). Sin `canal_dms` todo
+    es del principal. Se reparte lo que `agrupar` ya eligió, así que el tope por nivel
+    cuenta las dos partes juntas; el total de cada parte es el suyo, para su "+N more"."""
+    if destinos.dms() is None:
+        return grupos, []
+
+    def parte(privada: bool) -> list[Grupo]:
+        salida = []
+        for grupo in grupos:
+            pares = [
+                (linea, item)
+                for linea, item in zip(grupo.lineas, grupo.items, strict=True)
+                if es_de_dms(item) == privada
+            ]
+            if pares:
+                total = sum(1 for i in items if i.nivel == grupo.nivel and es_de_dms(i) == privada)
+                lineas, suyos = zip(*pares, strict=True)
+                salida.append(replace(grupo, lineas=lineas, total=total, items=suyos))
+        return salida
+
+    return parte(False), parte(True)
+
+
+def bloques_dms(grupos: list[Grupo]) -> list[dict]:
+    """Los bloques de la parte privada: los mismos que pinta `bloques`, con su propia
+    cabecera (el primer bloque) y su propio pie (lo que `bloques` deje de contexto al
+    final se quita, tenga la forma que tenga)."""
+    cuerpo = bloques(grupos)[1:]
+    while cuerpo and cuerpo[-1].get("type") == "context":
+        cuerpo.pop()
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": CABECERA_DMS}},
+        *cuerpo,
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": PIE_DMS}]},
+    ]
+
+
+def _publicar_dms(dia: date, privados: list[Grupo]) -> int:
+    """Publica la parte privada en `canal_dms` y solo ahí: si ese canal no admite el
+    mensaje, el escritor no lo manda a ningún otro sitio. Devuelve cuántas líneas
+    salieron; 0 si no había o si no se pudo. Nunca lanza: los casos que no salieron
+    quedan sin marcar y vuelven mañana."""
+    if not privados:
+        return 0
+    cuentas = _cuentas(privados)
+    try:
+        canal, ts = slack_writer.post_card(
+            bloques_dms(privados),
+            resumen_texto(privados).replace("Daily brief:", "Daily brief, direct messages:", 1),
+            **destinos.hacia(destinos.dms(), privado=True),
+        )
+    except Exception as exc:
+        logger.exception("resumen del día: no se pudo publicar la parte de mensajes directos")
+        _registrar(
+            ACCION_FALLIDO,
+            {"dia": str(dia), "parte": "dms", "motivo": f"{type(exc).__name__}: {exc}"},
+        )
+        return 0
+    try:
+        db.execute(
+            "update resumenes_prioridad set ahora = ahora + %s, hoy = hoy + %s, fyi = fyi + %s, "
+            "dms_channel_id = %s, dms_message_ts = %s, actualizado_at = now() where dia = %s",
+            (
+                cuentas[prioridad.AHORA],
+                cuentas[prioridad.HOY],
+                cuentas[prioridad.FYI],
+                canal,
+                ts,
+                dia,
+            ),
+        )
+    except Exception:
+        logger.exception("resumen del día: parte de DMs publicada (ts=%s) pero sin anotar", ts)
+    _registrar(
+        ACCION_PUBLICADO, {"dia": str(dia), "parte": "dms", **cuentas, "canal": canal, "ts": ts}
+    )
+    seguimiento._marcar([i.caso for g in privados for i in g.items if i.caso is not None])
+    return sum(cuentas.values())
+
+
+def _solo_dms(dia: date, privados: list[Grupo]) -> int:
+    """Un día en que lo único pendiente son mensajes directos: la misma reserva, y el
+    día queda `publicado` o `fallido` (para reintentar) según saliera o no."""
+    if not _reservar(dia):
+        return 0
+    lineas = _publicar_dms(dia, privados)
+    try:
+        db.execute(
+            "update resumenes_prioridad set estado = %s, actualizado_at = now() "
+            "where dia = %s and estado = 'reservado'",
+            ("publicado" if lineas else "fallido", dia),
+        )
+    except Exception:
+        # Se queda `reservado`: hoy ya no sale. Peor sería arriesgar un duplicado.
+        logger.exception("resumen del día: no se pudo cerrar la reserva de %s", dia)
+    return lineas
+
+
 def _cuentas(grupos: list[Grupo]) -> dict[str, int]:
     return {
         nivel: sum(len(g.lineas) for g in grupos if g.nivel == nivel) for nivel in prioridad.NIVELES
@@ -672,7 +803,11 @@ def _publicar(now: datetime | None, reader) -> int:
         return 0
 
     tope = max(0, int(db_config.value("resumen_prioridad_max_por_nivel", MAX_POR_NIVEL)))
-    grupos = agrupar(pendientes(ahora, reader), tope)
+    items = pendientes(ahora, reader)
+    # Con `canal_dms` (0051), lo que sale de sus mensajes directos va aparte.
+    grupos, privados = _repartir(agrupar(items, tope), items)
+    if privados and not grupos:
+        return _solo_dms(dia, privados)
     if not grupos:
         _cerrar_vacio(dia)
         return 0
@@ -717,7 +852,7 @@ def _publicar(now: datetime | None, reader) -> int:
     # Los casos del seguimiento que salieron quedan avisados exactamente igual que si
     # hubieran salido en "FOLLOW-UPS": la misma función, las mismas marcas.
     seguimiento._marcar([i.caso for g in grupos for i in g.items if i.caso is not None])
-    return sum(cuentas.values())
+    return sum(cuentas.values()) + _publicar_dms(dia, privados)
 
 
 def publicar(now: datetime | None = None, reader=None) -> int:

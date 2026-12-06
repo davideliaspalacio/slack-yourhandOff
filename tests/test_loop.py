@@ -108,6 +108,13 @@ def wiring(monkeypatch):
         "publicar",
         lambda reader=None: calls.__setitem__("resumenes", calls["resumenes"] + 1) or 0,
     )
+    # El resumen de a quién falta saludar (0051), también en esa pasada.
+    calls["saludos"] = []
+    monkeypatch.setattr(
+        loop.resumen_saludos,
+        "publicar",
+        lambda reader=None: calls["saludos"].append(reader) or 0,
+    )
     # El reporte semanal de empresas contratando (0040) se mira en la misma pasada.
     monkeypatch.setattr(
         loop.reporte_contratando,
@@ -640,6 +647,22 @@ def test_a_failing_event_recap_does_not_stop_the_loop(wiring, monkeypatch):
         raise RuntimeError("ledger caído")
 
     monkeypatch.setattr(loop.resumen_evento, "publicar", boom)
+    assert run(FakeClock(), max_cycles=2) == 2
+    assert wiring["alerts"] == []
+
+
+def test_the_ungreeted_summary_is_checked_with_the_daily_brief(wiring):
+    """0051: se mira en la misma pasada que el resumen del día y con el lector, que es
+    con lo que comprueba en vivo a quién falta saludar."""
+    run(FakeClock(), max_cycles=1)
+    assert len(wiring["saludos"]) == 1 and wiring["saludos"][0] is not None
+
+
+def test_a_failing_ungreeted_summary_does_not_stop_the_loop(wiring, monkeypatch):
+    def boom(reader=None):
+        raise RuntimeError("ledger caído")
+
+    monkeypatch.setattr(loop.resumen_saludos, "publicar", boom)
     assert run(FakeClock(), max_cycles=2) == 2
     assert wiring["alerts"] == []
 

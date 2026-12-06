@@ -623,6 +623,49 @@ export async function guardarCanalPresentaciones(formData: FormData) {
   revalidatePath("/ajustes");
 }
 
+// canal_introducciones y canal_dms (0051): a qué canal del Slack de Handoff van las
+// presentaciones y lo que sale de los mensajes directos. Cadenas, como
+// canal_presentaciones; la política panel_ajusta_canales_destino deja tocar estas dos
+// claves y solo con un id de canal o vacío. Vacío = todo sigue en el canal principal.
+// A diferencia de canal_presentaciones, aquí un valor que no vale se dice en pantalla:
+// pegar por error un canal del Founders Club (los dos campos se parecen) tiene que
+// verse, no quedarse guardado sin efecto.
+const CANALES_DESTINO = ["canal_introducciones", "canal_dms"];
+
+export type CanalDestinoState = { error?: string; ok?: boolean };
+
+export async function guardarCanalDestino(
+  _previo: CanalDestinoState,
+  formData: FormData,
+): Promise<CanalDestinoState> {
+  const clave = String(formData.get("key") ?? "");
+  if (!CANALES_DESTINO.includes(clave)) return { error: "Unknown setting." };
+  const canal = String(formData.get("value") ?? "").trim().toUpperCase();
+  if (canal && !/^[CG][A-Z0-9]{8,}$/.test(canal)) {
+    return { error: "That is not a Slack channel ID. It looks like C0123456789." };
+  }
+  const supabase = await createClient();
+  if (canal) {
+    // La misma regla que aplica la base en la política y el worker al publicar.
+    const { data: libre, error } = await supabase.rpc("canal_destino_libre", { p_canal: canal });
+    if (error) return { error: error.message };
+    if (libre !== true) {
+      return {
+        error: "That is a Founders Club channel. The agent never posts there: "
+          + "use a channel in the Handoff workspace.",
+      };
+    }
+  }
+  const { data, error } = await supabase.from("config")
+    .update({ value: canal, updated_at: new Date().toISOString() })
+    .eq("key", clave)
+    .select("key");
+  if (error) return { error: error.message };
+  if (!data || data.length === 0) return { error: "Could not save that channel." };
+  revalidatePath("/ajustes");
+  return { ok: true };
+}
+
 // saludo_sugerido_activo también es un booleano: el interruptor del saludo que el
 // agente sugiere cuando alguien se presenta. La política panel_ajusta_saludos (0037) es
 // la que permite tocar esta clave, y solo con true o false. Apagado, el aviso de

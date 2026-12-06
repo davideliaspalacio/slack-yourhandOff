@@ -7,6 +7,7 @@ import {
   guardarReporteInterruptor, guardarSaludoSugeridoActivo, guardarSeguimientoActivo, guardarSeguimientoInterruptor,
   guardarUmbral,
 } from "../acciones";
+import { CanalDestinoForm } from "./CanalDestinoForm";
 import { CanalesForm } from "./CanalesForm";
 import { ConectarClaude, type SesionOauth, type TokenMcp } from "./ConectarClaude";
 import { TokenHubspotForm } from "./TokenHubspotForm";
@@ -243,7 +244,7 @@ export default async function Ajustes() {
       ...Object.keys(EDITABLES_HILOS), "leer_hilos",
       ...Object.keys(EDITABLES_CHAT), "chat_responder_activo",
       ...Object.keys(EDITABLES_HUBSPOT), "hubspot_activo", "hubspot_desde",
-      "canal_presentaciones", "saludo_sugerido_activo", "seguimiento_activo", "dm_texto_activo",
+      "canal_presentaciones", "canal_introducciones", "canal_dms", "saludo_sugerido_activo", "seguimiento_activo", "dm_texto_activo",
       "enlace_app_activo",
       "unipile_pausado", "unipile_zona", "slack_channel_ids",
       "lector_estado", "exigir_evidencia", "slack_canales_todos"]);
@@ -294,6 +295,19 @@ export default async function Ajustes() {
   // primera pasada y escribe `now()` ahí. Nada anterior entra solo.
   const hubspotDesde = String(valores.get("hubspot_desde") ?? "");
   const canalIntros = String(valores.get("canal_presentaciones") ?? "");
+  // A qué canal del Slack de Handoff va cada cosa (0051). Vacío = el canal principal,
+  // igual que en el worker (delivery/destinos.py).
+  const canalesDestino: [string, string, string][] = [
+    ["canal_introducciones", "Introductions and new members",
+      "Introduction and new-member alerts, and the daily list of people you have not "
+      + "said hello to yet (which then leaves the daily brief). An introduction with a "
+      + "likely-customer signal still goes to the main channel."],
+    ["canal_dms", "Direct messages (private)",
+      "Everything that comes from your direct messages: reminders, suggested replies "
+      + "and the direct-message part of the daily brief. Use a private channel. If "
+      + "this channel cannot be used, those messages are held back, never posted in "
+      + "the main channel."],
+  ];
   // Encendido salvo que la base diga false, igual que en el worker
   // (delivery/saludo.py): nace encendido en 0037.
   const saludoSugerido = valores.get("saludo_sugerido_activo") !== false;
@@ -540,6 +554,17 @@ export default async function Ajustes() {
           {Object.entries(EDITABLES_REPORTE).map(fila)}
         </tbody>
       </table>
+
+      <h2>Where alerts are posted</h2>
+      <p>
+        Everything goes to the main cards channel unless you give these two their own
+        channel.
+      </p>
+      {canalesDestino.map(([clave, etiqueta, ayuda]) => (
+        <CanalDestinoForm key={`${clave}:${String(valores.get(clave) ?? "")}`}
+                          clave={clave} etiqueta={etiqueta} ayuda={ayuda}
+                          actual={String(valores.get(clave) ?? "")} />
+      ))}
 
       <h2>Channel alerts</h2>
       <p>
