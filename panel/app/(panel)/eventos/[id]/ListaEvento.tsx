@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
-  type Asistente, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, enRanking, estadoResearch,
-  SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, plano, tamanoCorto, tamanoFuente, textos,
+  type Asistente, type Campo, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, coincide, enRanking,
+  estadoResearch, fragmento, terminosDe,
+  SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, tamanoCorto, tamanoFuente, textos,
   vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
 import { empresaVisible, estadoLabel, hace } from "@/lib/format";
@@ -36,21 +37,6 @@ export function ListaEvento(
   const [error, setError] = useState<string | null>(null);
   const [, startTransition] = useTransition();
 
-  // El puesto se cuenta solo entre quienes pueden ser clientes: un competidor o alguien
-  // del club no ocupa sitio en el Top, aunque su empresa contrate mucho. Llegan ya
-  // ordenados por puntos; quien se marca a mano aquí cambia de grupo al momento.
-  const indice = useMemo(() => {
-    const marcados = asistentes.map((original) => {
-      const tipo = tipos[original.slack_user_id] ?? original.tipo;
-      return tipo === original.tipo ? original : { ...original, tipo };
-    });
-    const puestos = new Map(
-      marcados.filter(enRanking).map((a, i) => [a.slack_user_id, i + 1] as const),
-    );
-    return marcados.map((a) => ({
-      a, puesto: puestos.get(a.slack_user_id) ?? null, texto: buscable(a),
-    }));
-  }, [asistentes, tipos]);
   const notasDe = useMemo(() => {
     const mapa = new Map<string, Nota[]>();
     const vistas = new Set(notas.map((n) => n.id));
@@ -63,11 +49,30 @@ export function ListaEvento(
     return mapa;
   }, [notas, nuevas]);
 
+  // El puesto se cuenta solo entre quienes pueden ser clientes: un competidor o alguien
+  // del club no ocupa sitio en el Top, aunque su empresa contrate mucho. Llegan ya
+  // ordenados por puntos; quien se marca a mano aquí cambia de grupo al momento.
+  const indice = useMemo(() => {
+    const marcados = asistentes.map((original) => {
+      const tipo = tipos[original.slack_user_id] ?? original.tipo;
+      return tipo === original.tipo ? original : { ...original, tipo };
+    });
+    const puestos = new Map(
+      marcados.filter(enRanking).map((a, i) => [a.slack_user_id, i + 1] as const),
+    );
+    return marcados.map((a) => ({
+      a, puesto: puestos.get(a.slack_user_id) ?? null,
+      // Las notas del equipo también se buscan: "follow up", "wants a VA".
+      texto: buscable(a, (notasDe.get(a.slack_user_id) ?? [])
+        .map((n): Campo => ({ etiqueta: "Note", texto: n.texto }))),
+    }));
+  }, [asistentes, tipos, notasDe]);
+
   const hablado = (a: Asistente) => hablados[a.slack_user_id] ?? Boolean(a.hablado_at);
-  const terminos = plano(busqueda).split(/\s+/).filter(Boolean);
+  const terminos = terminosDe(busqueda);
   const visibles = indice.filter(({ a, puesto, texto }) => {
-    // Buscar manda sobre el filtro: quien teclea un nombre quiere a esa persona.
-    if (terminos.length) return terminos.every((t) => texto.includes(t));
+    // Buscar manda sobre el filtro: quien teclea algo quiere a todos los que lo tienen.
+    if (terminos.length) return coincide(texto, terminos);
     if (filtro === "top") return puesto != null && puesto <= TOP;
     if (filtro === "clientes") return a.tipo === "cliente";
     if (filtro === "conocidos") return yaConocido(a);
@@ -130,7 +135,7 @@ export function ListaEvento(
         {asistentes.length} people · {investigados} researched · {totalHablados} talked to
       </p>
       <input
-        type="search" className="buscar" placeholder="Search by name or company"
+        type="search" className="buscar" placeholder="Search anything: name, company, “med spa”, “agency”…"
         value={busqueda} onChange={(e) => setBusqueda(e.target.value)}
         autoComplete="off" autoCorrect="off" spellCheck={false} aria-label="Search people"
       />
@@ -144,10 +149,16 @@ export function ListaEvento(
         ))}
       </div>
       {error && <p className="notice error" role="alert">{error}</p>}
+      {terminos.length > 0 && visibles.length > 0 && (
+        <p className="muted">
+          {visibles.length} {visibles.length === 1 ? "person matches" : "people match"}
+        </p>
+      )}
 
       <div className="cards">
-        {visibles.map(({ a, puesto }) => (
+        {visibles.map(({ a, puesto, texto }) => (
           <Persona
+            acierto={terminos.length ? fragmento(texto, terminos) : null}
             key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
             foto={fotos[a.slack_user_id] ?? null}
             notas={notasDe.get(a.slack_user_id) ?? []}
@@ -183,8 +194,9 @@ function Foto({ url, nombre, grande }: { url: string | null; nombre: string | nu
 }
 
 function Persona({
-  a, puesto, hablado, foto, notas, abierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
+  a, puesto, hablado, foto, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
 }: {
+  acierto: Campo | null;
   a: Asistente; puesto: number | null; hablado: boolean; foto: string | null; notas: Nota[];
   abierto: boolean;
   alAbrir: () => void; alMarcar: (valor: boolean) => void;
@@ -232,6 +244,9 @@ function Persona({
           {[cargo, empresa].filter(Boolean).join(" · ") || "—"}
         </span>
         {tamano && <span className="tamano">{tamano}</span>}
+        {acierto && !abierto && (
+          <span className="acierto"><b>{acierto.etiqueta}:</b> {acierto.texto}</span>
+        )}
         {yaConocido(a) && (
           <span className="conocido">
             Met before{a.crm_empresa ? `: ${a.crm_empresa} has a deal in HubSpot` : ""}

@@ -207,9 +207,75 @@ export function estadoResearch(a: Asistente): string | null {
   return "Not researched yet";
 }
 
-// Lo que se busca al teclear: nombre, empresa, cargo y sector, sin acentos ni mayúsculas.
+// Buscar por cualquier palabra: "med spa", "agency", un nombre, una ciudad. Se mira todo
+// lo que se sabe de la persona —lo que se ve en la tarjeta y lo que no—, sin acentos ni
+// mayúsculas.
 export const plano = (texto: string) =>
-  texto.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  texto.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
-export const buscable = (a: Asistente) =>
-  plano([a.nombre, a.empresa, a.cargo, a.cargo_slack, a.sector].filter(Boolean).join(" "));
+const palabrasDe = (texto: string) => plano(texto).split(/[^a-z0-9]+/).filter(Boolean);
+
+// Los campos que no están a la vista en la tarjeta cerrada, con su nombre: cuando la
+// búsqueda acierta en uno de ellos, la tarjeta enseña el trozo para que se entienda por qué.
+export type Campo = { etiqueta: string; texto: string };
+export function camposOcultos(a: Asistente, extra: Campo[] = []): Campo[] {
+  const lista = (etiqueta: string, valor: unknown): Campo[] =>
+    textos(valor, 12).map((texto) => ({ etiqueta, texto }));
+  const abiertas = Array.isArray(a.vacantes_ok)
+    ? a.vacantes_ok.map((v) => (v as { titulo?: unknown } | null)?.titulo) : [];
+  const campos: Campo[] = [
+    { etiqueta: "Industry", texto: a.sector ?? "" },
+    { etiqueta: "Location", texto: a.ubicacion ?? "" },
+    { etiqueta: "About", texto: a.resumen ?? "" },
+    { etiqueta: "Fit", texto: a.razon ?? "" },
+    { etiqueta: "Fit", texto: a.evidencia ?? "" },
+    { etiqueta: "Asked in the club", texto: a.senal_cita ?? "" },
+    ...lista("Open role", abiertas),
+    ...lista("Role", a.roles),
+    ...lista("Role", a.roles_deslocalizables),
+    { etiqueta: "HubSpot", texto: a.crm_empresa ?? "" },
+    ...extra,
+  ];
+  return campos.filter((c) => c.texto.trim() !== "");
+}
+
+export type Buscable = { palabras: string[]; exactas: Set<string>; visibles: Set<string>; campos: Campo[] };
+export function buscable(a: Asistente, extra: Campo[] = []): Buscable {
+  const visibles = palabrasDe([a.nombre, a.empresa, a.cargo, a.cargo_slack].filter(Boolean).join(" "));
+  const campos = camposOcultos(a, extra);
+  const palabras = [...new Set([...visibles, ...campos.flatMap((c) => palabrasDe(c.texto))])];
+  return { palabras, exactas: new Set(palabras), visibles: new Set(visibles), campos };
+}
+
+// Todas las palabras tecleadas tienen que estar. Las ya terminadas, enteras ("med" no es
+// "media"); la última puede ir a medias, porque aún se está escribiendo.
+export const terminosDe = (busqueda: string) => palabrasDe(busqueda);
+const tiene = (palabras: Iterable<string>, exactas: Set<string>, termino: string, ultimo: boolean) => {
+  if (exactas.has(termino)) return true;
+  if (!ultimo) return false;
+  for (const p of palabras) if (p.startsWith(termino)) return true;
+  return false;
+};
+export const coincide = (b: Buscable, terminos: string[]) =>
+  terminos.every((t, i) => tiene(b.palabras, b.exactas, t, i === terminos.length - 1));
+
+// El trozo que explica el acierto, cuando alguna palabra no está en lo que la tarjeta ya
+// enseña (nombre, empresa, cargo). Devuelve el campo y unas palabras alrededor.
+export function fragmento(b: Buscable, terminos: string[]): Campo | null {
+  const fuera = terminos.filter(
+    (t, i) => !tiene(b.visibles, b.visibles, t, i === terminos.length - 1));
+  if (!fuera.length) return null;
+  for (const campo of b.campos) {
+    const palabras = campo.texto.split(/\s+/);
+    const donde = palabras.findIndex((p) => palabrasDe(p).some((w) => w.startsWith(fuera[0])));
+    if (donde < 0) continue;
+    const desde = Math.max(0, donde - 6);
+    const hasta = Math.min(palabras.length, donde + 9);
+    const trozo = palabras.slice(desde, hasta).join(" ");
+    return {
+      etiqueta: campo.etiqueta,
+      texto: `${desde > 0 ? "…" : ""}${trozo}${hasta < palabras.length ? "…" : ""}`.slice(0, 220),
+    };
+  }
+  return null;
+}

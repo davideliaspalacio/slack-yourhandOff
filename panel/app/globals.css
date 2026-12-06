@@ -129,6 +129,8 @@ details > summary { cursor: pointer; }
 .evento .pill.puntos.bajo { color: var(--muted); }
 .evento .conocido { color: var(--accent); font-weight: 600; }
 .evento .tamano { font-weight: 600; }
+/* Por qué salió en la búsqueda, cuando la palabra no está en lo que la tarjeta enseña. */
+.evento .acierto { font-size: 14px; overflow-wrap: anywhere; }
 /* Las vacantes: un botón grande por publicación, visible sin abrir la tarjeta. */
 .evento .vacantes { display: grid; gap: 8px; padding: 0 16px 14px; }
 .evento a.vacante { display: grid; gap: 2px; padding: 12px 14px; min-height: 48px; border-radius: 10px;
