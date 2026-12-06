@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 
 from .. import canales, estado_lector, guards, ops_alerts
 from ..accounts import decisor, radar
-from ..crm import hubspot_sync
+from ..crm import hubspot_evento, hubspot_sync
 from ..delivery import (
     aviso_lector,
     enlace_app,
@@ -185,6 +185,24 @@ def _hubspot() -> None:
         return
     if sincronizadas:
         logger.info("hubspot: %d persona(s) sincronizada(s) con el CRM", sincronizadas)
+
+
+def _hubspot_evento() -> None:
+    """Las notas de los eventos, al HubSpot de Handoff (crm/hubspot_evento.py, 0050).
+
+    En cada vuelta y no al ritmo de `_hubspot`: durante un evento, quien hace el
+    seguimiento tiene que ver la nota a los pocos minutos de apuntarla. Se puede
+    porque sin nada pendiente la pasada son unas consultas a la base y ninguna
+    llamada a HubSpot, y con trabajo toca a tres personas como mucho. Los
+    interruptores y el tope diario los gestiona por dentro, y no lanza; esta guarda
+    es la segunda línea."""
+    try:
+        sincronizadas = hubspot_evento.sincronizar_pendientes()
+    except Exception:
+        logger.exception("hubspot de eventos fallido; se reintenta en la vuelta siguiente")
+        return
+    if sincronizadas:
+        logger.info("hubspot de eventos: %d persona(s) al día en el CRM", sincronizadas)
 
 
 def _rastro_dms(reader) -> None:
@@ -515,6 +533,7 @@ def run_loop(
             _eventos_canal(reader)
             _miembros_nuevos(reader)
             _listas_evento(reader)
+            _hubspot_evento()
             if clock() >= next_hubspot:
                 next_hubspot = clock() + MINUTOS_ENTRE_PASADAS_HUBSPOT * 60
                 _hubspot()
