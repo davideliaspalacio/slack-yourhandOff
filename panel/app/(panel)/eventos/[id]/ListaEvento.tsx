@@ -4,8 +4,8 @@ import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
   type Asistente, type Campo, type Dm, type Dms, type Nota, type Publicacion, type Tipo, TIPO_LABELS, TOP, buscable,
-  coincide, deboRespuesta, dmDetalle, dmLinea, enRanking, estadoResearch, fragmento, terminosDe,
-  SIN_FOTO, enlaceMensaje, enlacesVacantes, motivos, nivelPuntos, tamanoCorto, tamanoFuente, textos,
+  coincide, deboRespuesta, dmDetalle, insignias, enRanking, estadoResearch, fragmento, terminosDe,
+  SIN_FOTO, enlaceMensaje, enlacesVacantes, nivelPuntos, tamanoCorto, tamanoFuente, textos,
   vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
 import {
@@ -99,7 +99,19 @@ export function ListaEvento(
     return true;
   });
   const totalHablados = asistentes.filter(hablado).length;
-  const investigados = asistentes.filter((a) => a.dossier_version != null).length;
+  // Cuántos hay detrás de cada filtro, para saber qué se va a ver antes de tocarlo.
+  const enTop = indice.filter(({ puesto }) => puesto != null && puesto <= TOP);
+  const topHablados = enTop.filter(({ a }) => hablado(a)).length;
+  const cuenta: Record<Filtro, number> = {
+    top: enTop.length,
+    clientes: indice.filter(({ a }) => a.tipo === "cliente").length,
+    conocidos: indice.filter(({ a }) => yaConocido(a)).length,
+    todos: indice.length,
+    pendientes: indice.filter(({ a, puesto }) => puesto != null && !hablado(a)).length,
+    hablados: totalHablados,
+    aparte: indice.filter(({ a }) => a.tipo === "competidor" || a.tipo === "club").length,
+    debo: indice.filter(({ a }) => deboRespuesta(dms?.[a.slack_user_id])).length,
+  };
 
   const marcar = (a: Asistente, valor: boolean) => {
     setError(null);
@@ -148,9 +160,16 @@ export function ListaEvento(
 
   return (
     <div className="evento">
-      <p className="muted">
-        {asistentes.length} people · {investigados} researched · {totalHablados} talked to
-      </p>
+      <div className="progreso">
+        <p>
+          <strong>{topHablados} of {enTop.length}</strong> of your Top {TOP} talked to
+          <span className="muted"> · {totalHablados} of {asistentes.length} people overall</span>
+        </p>
+        <div className="barra" role="progressbar" aria-valuemin={0} aria-valuemax={enTop.length}
+          aria-valuenow={topHablados} aria-label={`Top ${TOP} talked to`}>
+          <span style={{ width: `${enTop.length ? (100 * topHablados) / enTop.length : 0}%` }} />
+        </div>
+      </div>
       <input
         type="search" className="buscar" placeholder="Search anything: name, company, “med spa”, “agency”…"
         value={busqueda} onChange={(e) => setBusqueda(e.target.value)}
@@ -161,10 +180,17 @@ export function ListaEvento(
           <button key={valor} type="button"
             className={!terminos.length && filtro === valor ? "on" : ""}
             onClick={() => { setFiltro(valor); setBusqueda(""); }}>
-            {texto}
+            {texto} <span className="n">{cuenta[valor]}</span>
           </button>
         ))}
       </div>
+      {!terminos.length && filtro === "top" && (
+        <p className="muted leyenda">
+          Ranked by score, 0 to 100: <span className="punto alto" /> 60+ talk to them first{" "}
+          <span className="punto medio" /> 30 to 59 worth a chat{" "}
+          <span className="punto bajo" /> under 30 low priority. Tap a person for the details.
+        </p>
+      )}
       {error && <p className="notice error" role="alert">{error}</p>}
       {terminos.length > 0 && visibles.length > 0 && (
         <p className="muted">
@@ -263,7 +289,7 @@ function Persona({
   const cargo = a.cargo || a.cargo_slack;
   const perfil = perfilLinkedin(a.persona_fuente, a.enlaces_equipo);
   const linkedin = perfil ?? busquedaLinkedin(a.nombre, empresa);
-  const razones = motivos(a);
+  const chapas = insignias(a, dm);
   const pendiente = estadoResearch(a);
   const tamano = tamanoCorto(a);
   const fuenteTamano = tamanoFuente(a);
@@ -277,7 +303,7 @@ function Persona({
   const roles = textos(a.roles, 3).join(", ");
 
   return (
-    <div className={`card person${hablado ? " hablado" : ""}`}>
+    <div className={`card person${hablado ? " hablado" : ""}${abierto ? " abierta" : ""}`}>
       <button type="button" className="resumen" onClick={alAbrir} aria-expanded={abierto}>
         <Foto url={foto} nombre={a.nombre} grande={abierto} />
         <span className="head">
@@ -286,7 +312,7 @@ function Persona({
             {a.nombre ?? a.slack_user_id}
           </span>
           {hablado
-            ? <span className="pill contactado">Talked</span>
+            ? <span className="pill contactado">Talked ✓</span>
             : a.tipo === "cliente"
               ? <span className="pill cliente">Client</span>
             : a.tipo !== "prospecto"
@@ -295,58 +321,49 @@ function Persona({
               ? <span className={`pill puntos ${nivelPuntos(a.puntos)}`}>Score {a.puntos}</span>
               : <span className="pill">No dossier</span>}
         </span>
-        <span className="muted">
-          {[cargo, empresa].filter(Boolean).join(" · ") || "—"}
+        <span className="muted quien">
+          {[cargo, empresa, tamano].filter(Boolean).join(" · ") || "—"}
         </span>
-        {tamano && <span className="tamano">{tamano}</span>}
+        {chapas.length > 0 && (
+          <span className="chapas">
+            {chapas.map((c) => <span key={c.texto} className={`chapa ${c.clase}`}>{c.texto}</span>)}
+          </span>
+        )}
         {acierto && !abierto && (
           <span className="acierto"><b>{acierto.etiqueta}:</b> {acierto.texto}</span>
         )}
-        {yaConocido(a) && (
-          <span className="conocido">
-            Met before{a.crm_empresa ? `: ${a.crm_empresa} has a deal in HubSpot` : ""}
-          </span>
-        )}
-        {a.tipo === "cliente" && (
-          <span className="conocido">
-            Client{a.crm_empresa ? `: ${a.crm_empresa}` : ""}
-          </span>
-        )}
-        {a.tipo === "prospecto" && razones.map((r) => <span key={r} className="razon">{r}</span>)}
-        {dm && !abierto && (
-          <span className={`dm${deboRespuesta(dm) ? " debo" : ""}`}>{dmLinea(dm)}</span>
-        )}
         {a.estado === "descartado" && <span className="muted">Discarded in the panel</span>}
         {notas.length > 0 && !abierto && (
-          <span className="muted">📝 {notas[notas.length - 1].texto}</span>
+          <span className="muted nota-corta">📝 {notas[notas.length - 1].texto}</span>
         )}
+        <span className="muted abrir">{abierto ? "Hide details ▴" : "Details and notes ▾"}</span>
       </button>
 
       {abiertas.length > 0 && (
         <div className="vacantes">
+          <span className="titulo-seccion bien">
+            Open roles · confirmed {a.vacantes_at ? hace(a.vacantes_at) : "today"}
+          </span>
           {abiertas.map((v) => (
             <a key={v.url} href={v.url} target="_blank" rel="noreferrer" className="vacante">
-              <span className="titulo">Open role: {v.titulo}</span>
-              <span className="sitio">View on {v.sitio} ↗</span>
+              <span className="titulo">{v.titulo}{v.latam && <span className="latam"> · LATAM fit</span>}</span>
+              <span className="sitio">{v.sitio} ↗</span>
             </a>
           ))}
-          <span className="muted comprobado">
-            ✓ Confirmed open {a.vacantes_at ? hace(a.vacantes_at) : "today"}
-          </span>
         </div>
       )}
       {sinComprobar.length > 0 && (
         <div className="vacantes">
+          <span className="titulo-seccion duda">
+            Roles seen in our research · not verified, may be closed
+          </span>
           {sinComprobar.map((v, i) => (
             <a key={v.url} href={v.url} target="_blank" rel="noreferrer"
               className="vacante dudosa">
-              <span className="titulo">
-                {i === 0 && roles ? `Not verified: ${roles}` : "Not verified: another posting"}
-              </span>
-              <span className="sitio">View on {v.sitio} ↗</span>
+              <span className="titulo">{i === 0 && roles ? roles : "Another posting"}</span>
+              <span className="sitio">{v.sitio} ↗</span>
             </a>
           ))}
-          <span className="muted comprobado">Seen when we researched them. It may be closed.</span>
         </div>
       )}
       {cerrada && (
@@ -359,83 +376,111 @@ function Persona({
 
       {abierto && (
         <div className="detalle">
-          {a.senal_cita && (
-            <blockquote>
-              “{a.senal_cita}” <span className="muted">— in the club, {hace(a.senal_at)}</span>
-            </blockquote>
-          )}
-          {verDms && (
-            <p className={dm ? `dm${deboRespuesta(dm) ? " debo" : ""}` : "muted"}>
-              {dm ? dmDetalle(dm) : "No recent DMs with them."}
-              <span className="muted"> Private: not shown to the rest of the team here.</span>
-            </p>
-          )}
-          {a.resumen && <p>{a.resumen}</p>}
-          {a.tipo === "prospecto" && (
-            <p className="muted">
-              Score {a.puntos} of 100 (higher is better)
-              {a.encaje != null && <> · Fit {a.encaje} of 3</>}
-            </p>
-          )}
-          {a.razon && <p className="muted">Fit: {a.razon}</p>}
-          <p className="muted">
-            {[a.sector, a.ubicacion, a.estado ? estadoLabel(a.estado) : null]
-              .filter(Boolean).join(" · ")}
-            {pendiente && <> {pendiente}.</>}
-          </p>
-          <p className="muted">
-            {tamano
-              ? <>Company size: <strong>{tamano}</strong> (source: {fuenteTamano})</>
-              : "Company size: no reliable number found"}
-          </p>
-          <p className="enlaces">
-            {linkedin && (
-              <a href={linkedin} target="_blank" rel="noreferrer">
-                {perfil ? "LinkedIn profile" : "Find on LinkedIn"}
-              </a>
+          {/* Lo que se hace de pie en el evento va primero: marcar y apuntar. */}
+          <section className="hacer">
+            <div className="actions">
+              <button type="button" className={hablado ? "" : "primary"}
+                onClick={() => alMarcar(!hablado)}>
+                {hablado ? "Undo talked" : "✓ Mark as talked"}
+              </button>
+              {linkedin && (
+                <a className="boton" href={linkedin} target="_blank" rel="noreferrer">
+                  {perfil ? "LinkedIn" : "Find on LinkedIn"} ↗
+                </a>
+              )}
+            </div>
+            <textarea
+              value={texto} onChange={(e) => setTexto(e.target.value)} rows={2} maxLength={4000}
+              placeholder="Note (tap the mic on your keyboard to dictate)"
+              aria-label={`Note about ${a.nombre ?? "this person"}`}
+            />
+            {texto.trim() && (
+              <div className="actions">
+                <button type="button" className="primary"
+                  onClick={() => alApuntar(texto, () => setTexto(""))}>
+                  Save note
+                </button>
+              </div>
             )}
-            {a.prospect_id && <Link href={`/personas/${a.prospect_id}`}>Full dossier</Link>}
-          </p>
+            {notas.length > 0 && (
+              <ul className="notas">
+                {notas.map((n) => (
+                  <li key={n.id}>
+                    {n.texto} <span className="muted">— {hace(n.created_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {hubspot && (
+              <EnHubspot hubspot={hubspot} usuario={a.slack_user_id} hablado={hablado} notas={notas} />
+            )}
+          </section>
+
+          {(a.senal_cita || a.razon || yaConocido(a) || a.tipo === "cliente") && (
+            <section>
+              <h3>Why talk to them</h3>
+              {a.senal_cita && (
+                <blockquote>
+                  “{a.senal_cita}” <span className="muted">— in the club, {hace(a.senal_at)}</span>
+                </blockquote>
+              )}
+              {yaConocido(a) && (
+                <p className="conocido">
+                  Met before{a.crm_empresa ? `: ${a.crm_empresa} has a deal in HubSpot` : ""}
+                </p>
+              )}
+              {a.tipo === "cliente" && (
+                <p className="conocido">Client{a.crm_empresa ? `: ${a.crm_empresa}` : ""}</p>
+              )}
+              {a.razon && <p>{a.razon}</p>}
+              {a.tipo === "prospecto" && (
+                <p className="muted">
+                  Score {a.puntos} of 100
+                  {a.encaje != null && <> · Fit {a.encaje} of 3</>}
+                </p>
+              )}
+            </section>
+          )}
+
+          {verDms && (
+            <section>
+              <h3>Your DMs <span className="muted">· only you see this here</span></h3>
+              <p className={dm ? `dm${deboRespuesta(dm) ? " debo" : ""}` : "muted"}>
+                {dm ? dmDetalle(dm) : "No recent DMs with them."}
+              </p>
+            </section>
+          )}
+
+          <section>
+            <h3>About</h3>
+            {a.resumen && <p>{a.resumen}</p>}
+            <dl>
+              {a.sector && <><dt>Industry</dt><dd>{a.sector}</dd></>}
+              {a.ubicacion && <><dt>Location</dt><dd>{a.ubicacion}</dd></>}
+              <dt>Company size</dt>
+              <dd>{tamano ? <>{tamano} <span className="muted">(source: {fuenteTamano})</span></>
+                : <span className="muted">no reliable number found</span>}</dd>
+              {a.estado && <><dt>Status</dt><dd>{estadoLabel(a.estado)}</dd></>}
+            </dl>
+            {pendiente && <p className="muted">{pendiente}.</p>}
+            {a.prospect_id && (
+              <p><Link href={`/personas/${a.prospect_id}`}>Full dossier →</Link></p>
+            )}
+          </section>
 
           {publicaciones && (
-            publicaciones.length > 0 ? (
-              <>
-                <p className="muted">What they&apos;ve posted</p>
+            <section>
+              <h3>What they&apos;ve posted in the club</h3>
+              {publicaciones.length > 0 ? (
                 <ul className="publicaciones">
                   {publicaciones.map((p) => (
                     <Mensaje key={`${p.channel_id}${p.ts}`} p={p} teamId={teamId} />
                   ))}
                 </ul>
-              </>
-            ) : <p className="muted">No posts read yet.</p>
+              ) : <p className="muted">No posts read yet.</p>}
+            </section>
           )}
 
-          {notas.length > 0 && (
-            <ul className="notas">
-              {notas.map((n) => (
-                <li key={n.id}>
-                  {n.texto} <span className="muted">— {hace(n.created_at)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-          <textarea
-            value={texto} onChange={(e) => setTexto(e.target.value)} rows={3} maxLength={4000}
-            placeholder="Note (tap the mic on your keyboard to dictate)"
-            aria-label={`Note about ${a.nombre ?? "this person"}`}
-          />
-          <div className="actions">
-            <button type="button" className="primary" disabled={!texto.trim()}
-              onClick={() => alApuntar(texto, () => setTexto(""))}>
-              Save note
-            </button>
-            <button type="button" onClick={() => alMarcar(!hablado)}>
-              {hablado ? "Undo talked" : "Mark as talked"}
-            </button>
-          </div>
-          {hubspot && (
-            <EnHubspot hubspot={hubspot} usuario={a.slack_user_id} hablado={hablado} notas={notas} />
-          )}
           <p className="muted tipo">
             {a.tipo === "prospecto"
               ? <>Not a prospect?{" "}

@@ -194,6 +194,35 @@ export function motivos(a: Asistente): string[] {
   return salida;
 }
 
+// Lo mismo, en chapas cortas para la tarjeta cerrada. El color dice cuánto fiarse:
+// verde es bueno y comprobado, naranja es "sin comprobar", rojo es algo que se le debe.
+export type Insignia = { texto: string; clase: "bien" | "duda" | "ayuda" | "crm" | "mal" | "gris" };
+export function insignias(
+  a: Asistente, dm: { ultimo_de: string; respondido: boolean } | null,
+): Insignia[] {
+  const salida: Insignia[] = [];
+  if (a.senal_cita) salida.push({ texto: "Asked for help in the club", clase: "ayuda" });
+  const abiertas = vacantesAbiertas(a, 8);
+  if (abiertas.length) {
+    salida.push({
+      texto: `Hiring now · ${abiertas.length} open role${abiertas.length === 1 ? "" : "s"}`,
+      clase: "bien",
+    });
+    if (abiertas.some((v) => v.latam)) salida.push({ texto: "We can staff it from LATAM", clase: "bien" });
+  } else if (vacantesSinComprobar(a)) {
+    salida.push({ texto: "May be hiring · not verified", clase: "duda" });
+  } else if (a.vacantes_estado === "cerradas") {
+    salida.push({ texto: "Roles closed", clase: "gris" });
+  }
+  if (a.tipo === "prospecto" && a.crm === "conocido") salida.push({ texto: "Met before", clase: "crm" });
+  if (dm) {
+    salida.push(dm.ultimo_de === "otro" && !dm.respondido
+      ? { texto: "You owe them a reply", clase: "mal" }
+      : { texto: "DMed before", clase: "gris" });
+  }
+  return salida;
+}
+
 // La vacante que tenía y ya no está, para decirlo en vez de callarlo.
 export function vacanteCerrada(a: Asistente): string | null {
   if (a.vacantes_estado !== "cerradas") return null;

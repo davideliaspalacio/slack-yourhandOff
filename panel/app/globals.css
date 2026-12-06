@@ -136,11 +136,13 @@ details > summary { cursor: pointer; }
 .evento .dm.debo { color: var(--alta); font-weight: 600; }
 /* Las vacantes: un botón grande por publicación, visible sin abrir la tarjeta. */
 .evento .vacantes { display: grid; gap: 8px; padding: 0 16px 14px; }
-.evento a.vacante { display: grid; gap: 2px; padding: 12px 14px; min-height: 48px; border-radius: 10px;
+.evento a.vacante { display: flex; gap: 12px; align-items: center; justify-content: space-between;
+                    padding: 10px 14px; min-height: 48px; border-radius: 10px;
                     border: 1px solid var(--media); color: inherit; text-decoration: none; }
 .evento a.vacante:hover { background: var(--warn); text-decoration: none; }
-.evento a.vacante .titulo { font-weight: 600; color: var(--media); overflow-wrap: anywhere; }
-.evento a.vacante .sitio { color: var(--accent); font-size: 14px; }
+.evento a.vacante .titulo { font-weight: 600; overflow-wrap: anywhere; }
+.evento a.vacante .latam { color: var(--baja); font-weight: 400; }
+.evento a.vacante .sitio { color: var(--accent); font-size: 14px; flex: none; }
 .evento a.vacante.dudosa { border-style: dashed; border-color: var(--line); }
 .evento a.vacante.dudosa .titulo { color: var(--muted); }
 .evento .comprobado { font-size: 13px; }
@@ -159,6 +161,42 @@ details > summary { cursor: pointer; }
                             border-left: 3px solid var(--line); font-size: 14px; }
 .evento .publicaciones .texto { font-size: 15px; overflow-wrap: anywhere; }
 .evento .publicaciones .texto.entero { white-space: pre-wrap; }
+/* La cabecera: cuánto del Top lleva hablado, y los filtros con su cuenta. */
+.evento .progreso p { margin: 0 0 6px; }
+.evento .barra { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin-bottom: 12px; }
+.evento .barra span { display: block; height: 100%; background: var(--baja); }
+.evento .filters .n { color: var(--muted); font-weight: 400; margin-left: 2px; }
+.evento .leyenda { font-size: 13px; margin: -6px 0 12px; }
+.evento .punto { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin: 0 4px 0 8px;
+                 background: var(--muted); }
+.evento .punto.alto { background: var(--baja); margin-left: 4px; } .evento .punto.medio { background: var(--media); }
+/* Las chapas: por qué importa esta persona, de un vistazo. Verde: bueno y comprobado.
+   Naranja: sin comprobar. Rojo: algo que se le debe. */
+.evento .chapas { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.evento .chapa { padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+                 border: 1px solid var(--line); color: var(--muted); }
+.evento .chapa.bien { border-color: var(--baja); color: var(--baja); }
+.evento .chapa.duda { border-color: var(--media); color: var(--media); border-style: dashed; }
+.evento .chapa.ayuda, .evento .chapa.crm { border-color: var(--accent); color: var(--accent); }
+.evento .chapa.mal { border-color: var(--alta); color: var(--alta); }
+.evento .abrir { font-size: 13px; }
+.evento .nota-corta { overflow-wrap: anywhere; }
+.evento .card.person.abierta { border-color: var(--accent); }
+.evento .titulo-seccion { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+.evento .titulo-seccion.bien { color: var(--baja); } .evento .titulo-seccion.duda { color: var(--media); }
+.evento a.vacante { border-color: var(--baja); }
+/* El detalle, por secciones con su título. */
+.evento .detalle { gap: 0; }
+.evento .detalle section { display: grid; gap: 8px; padding: 14px 0; border-top: 1px solid var(--line); }
+.evento .detalle h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .03em;
+                      color: var(--muted); }
+.evento .detalle h3 .muted { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.evento .detalle dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
+.evento .detalle dt { color: var(--muted); } .evento .detalle dd { margin: 0; overflow-wrap: anywhere; }
+.evento .detalle .actions { margin-top: 0; flex-wrap: wrap; }
+.evento .detalle .actions button, .evento a.boton { flex: 1 1 150px; min-height: 48px; }
+.evento a.boton { display: inline-flex; align-items: center; justify-content: center; padding: 0 14px;
+                  border: 1px solid var(--line); border-radius: 8px; color: inherit; }
 .evento textarea { width: 100%; font: inherit; font-size: 16px; padding: 10px 12px; }
 @media (max-width: 700px) {
   .filters.scroll button { flex: none; white-space: nowrap; padding: 8px 14px; }
