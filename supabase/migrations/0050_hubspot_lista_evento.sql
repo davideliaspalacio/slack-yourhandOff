@@ -15,13 +15,16 @@
 --     hubspot_estado = null              aún no se intentó
 --                      'sincronizada'    contacto hecho y todas sus notas escritas
 --                      'sin_email'       no hay correo: no se inventa un contacto
---                      'correo_personal' solo hay un correo gratuito (Gmail…): tampoco,
---                                        por la misma razón que en 0035 (duplicaría a
---                                        alguien que el equipo ya tiene con el de trabajo)
+--                      'sin_confirmar'   se mandó una nota y no se sabe si HubSpot la
+--                                        creó (timeout, 5xx): no se reintenta, se enseña
 --                      'error'           HubSpot falló; se reintenta solo
+--   Un correo personal (Gmail…) del perfil sí vale aquí, a diferencia de 0035: es el que
+--   puso la persona, y a quien se conoció en persona hay que poder escribirle. Lo que no
+--   se hace nunca es sacar una empresa de un dominio de correo gratuito.
 -- - Por nota: el id de la nota en HubSpot. `hubspot_at` se pone ANTES de llamar (es la
 --   reserva): una nota con `hubspot_at` nunca se vuelve a mandar, así que cada nota se
---   escribe una sola vez aunque haya dos workers o un reintento.
+--   escribe una sola vez aunque haya dos workers o un reintento. Una nota con
+--   `hubspot_at` y sin `hubspot_note_id` pasado un rato es una que no se pudo confirmar.
 -- - La nota de "se habló con esta persona" de quien no tiene ninguna nota apuntada lleva
 --   la misma pareja de columnas, en el asistente (`hubspot_encuentro_*`).
 --
@@ -35,9 +38,12 @@
 
 alter table public.lista_asistentes
     add column hubspot_estado            text
-        check (hubspot_estado in ('sincronizada', 'sin_email', 'correo_personal', 'error')),
+        check (hubspot_estado in ('sincronizada', 'sin_email', 'sin_confirmar', 'error')),
     add column hubspot_contact_id        text,
     add column hubspot_company_id        text,
+    -- El dominio con el que se encontró o se creó esa empresa: la siguiente persona de
+    -- la misma empresa reutiliza el id de aquí en vez de buscarla (y duplicarla).
+    add column hubspot_company_dominio   text,
     -- Cuándo quedó al día por última vez (contacto y todas las notas).
     add column hubspot_at                timestamptz,
     -- El último error, en inglés porque se lee en el panel. null cuando todo va bien.
@@ -56,11 +62,21 @@ alter table public.lista_notas
 
 create index lista_asistentes_hubspot_idx on public.lista_asistentes (hubspot_intento_at)
     where hablado_at is not null;
+create index lista_asistentes_hubspot_empresa_idx
+    on public.lista_asistentes (hubspot_company_dominio)
+    where hubspot_company_id is not null;
 create index lista_notas_hubspot_idx on public.lista_notas (lista_id, slack_user_id)
     where hubspot_at is null;
 
 -- Su propio interruptor, por debajo de `hubspot_activo` (que sigue mandando: apagado,
 -- nada escribe en el CRM). Nace encendido porque esto ya está aprobado; sirve para
 -- parar solo las notas de evento sin apagar el resto de HubSpot.
-insert into public.config (key, value) values ('hubspot_evento_activo', 'true'::jsonb)
+--
+-- Y su propio cupo diario de LLAMADAS a HubSpot (una persona nueva son entre 3 y 6),
+-- contado aparte del de `hubspot_por_dia`: en un evento son muchas, y con el cupo
+-- general dejarían sin sitio a la sincronización de siempre y al cruce de clientes.
+-- Ninguno de los dos gasta del otro (tools/hubspot.py, ámbito `evento`).
+insert into public.config (key, value) values
+    ('hubspot_evento_activo', 'true'::jsonb),
+    ('hubspot_evento_por_dia', '400'::jsonb)
 on conflict (key) do nothing;

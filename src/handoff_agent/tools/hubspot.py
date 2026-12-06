@@ -74,6 +74,20 @@ ACCION_ESTADO = "hubspot_estado"
 ZONA_POR_DEFECTO = "America/New_York"
 TOPE_POR_DEFECTO = 25
 
+# Las notas de evento (crm/hubspot_evento.py, 0050) llevan su propio cupo de llamadas:
+# durante un retiro son muchas, y con el cupo general dejarían sin sitio a la
+# sincronización de siempre y al cruce de clientes. Un cliente creado con este ámbito
+# apunta sus llamadas con otra acción y las mide contra otra clave de config; todo lo
+# demás (llave, interruptor, kill switch, freno) es lo mismo.
+AMBITO_EVENTO = "evento"
+ACCION_LLAMADA_EVENTO = "hubspot_llamada_evento"
+TOPE_EVENTO_POR_DEFECTO = 400
+# ámbito -> (acción del ledger, clave del tope en config, tope por defecto)
+_AMBITOS = {
+    None: (ACCION_LLAMADA, "hubspot_por_dia", TOPE_POR_DEFECTO),
+    AMBITO_EVENTO: (ACCION_LLAMADA_EVENTO, "hubspot_evento_por_dia", TOPE_EVENTO_POR_DEFECTO),
+}
+
 # Reintentos: 429 y 5xx. Cuatro intentos con espera 1-2-4 s cubren el rate limit de
 # HubSpot (ventanas de 10 s) sin que un ciclo del worker se quede colgado minutos.
 _MAX_INTENTOS = 4
@@ -92,21 +106,46 @@ NOTA_A_EMPRESA = 190
 
 _TEXTO_MAX = 65536
 
+# Fallos de red en los que la petición no llegó a salir: no se pudo abrir la conexión.
+# Cualquier otro (timeout de lectura, conexión cortada a medias) puede haber llegado.
+_SIN_CONEXION = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
 
 class HubSpotError(RuntimeError):
-    """HubSpot falló o respondió algo inesperado. No frena nada por sí solo."""
+    """HubSpot falló o respondió algo inesperado. No frena nada por sí solo.
+
+    `status` es el código HTTP cuando hubo respuesta. `sin_enviar` es True solo cuando
+    es seguro que la petición no llegó a HubSpot (un freno de antes de llamar, o no se
+    pudo ni conectar). Con las dos cosas, quien escribe algo que no se puede repetir
+    -- una nota -- sabe si es seguro reintentar: sin enviar o con un 4xx, no se creó
+    nada; cualquier otro fallo puede haber escrito y no se sabe.
+    """
+
+    sin_enviar = False
+
+    def __init__(self, *args, status: int | None = None, sin_enviar: bool = False) -> None:
+        super().__init__(*args)
+        self.status = status
+        if sin_enviar:
+            self.sin_enviar = True
 
 
 class HubSpotNoConfigurado(HubSpotError):
     """No hay llave: ni en la tabla `secretos` ni en HUBSPOT_TOKEN."""
 
+    sin_enviar = True
+
 
 class HubSpotPausado(HubSpotError):
     """`hubspot_activo` está apagado: nada escribe en el CRM hasta que una persona lo encienda."""
 
+    sin_enviar = True
+
 
 class HubSpotTopeDiario(HubSpotError):
-    """Ya se hicieron hoy todas las llamadas que permite `hubspot_por_dia`."""
+    """Ya se hicieron hoy todas las llamadas que permite el tope diario de este ámbito."""
+
+    sin_enviar = True
 
 
 class HubSpotRateLimit(HubSpotError):
@@ -244,10 +283,10 @@ def _inicio_del_dia(ahora: datetime) -> datetime:
     return ahora.astimezone(_zona()).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _llamadas_hoy() -> int:
+def _llamadas_hoy(accion: str = ACCION_LLAMADA) -> int:
     row = db.fetch_one(
         "select count(*) as n from agent_actions where action = %s and created_at >= %s",
-        (ACCION_LLAMADA, _inicio_del_dia(_ahora_utc())),
+        (accion, _inicio_del_dia(_ahora_utc())),
     )
     return row["n"]
 
@@ -325,10 +364,17 @@ class HubSpot:
     `estado()`, que es diagnóstico de solo lectura y está documentado aparte.
     """
 
-    def __init__(self, token: str | None = None) -> None:
+    def __init__(
+        self, token: str | None = None, *, ambito: str | None = None, reintentar: bool = True
+    ) -> None:
         # Un token explícito solo para los tests y el CLI; en producción se relee de
         # `secretos` en cada llamada, que es lo que permite cambiar la llave en caliente.
         self._token_fijo = token
+        # El ámbito decide contra qué cupo diario cuentan las llamadas (ver `_AMBITOS`).
+        self._accion, self._clave_tope, self._tope_defecto = _AMBITOS[ambito]
+        # `reintentar=False`: ni un reintento dentro del cliente. Para quien ya vuelve
+        # a pasar cada pocos segundos y no puede quedarse esperando a un HubSpot caído.
+        self._reintentar = reintentar
 
     # --- guardarraíles -------------------------------------------------------------
 
@@ -340,51 +386,65 @@ class HubSpot:
                 "hubspot_activo está apagado en config; encenderlo es decisión humana (Settings)"
             )
         guards.check_kill_switch()
-        tope = db_config.value("hubspot_por_dia", TOPE_POR_DEFECTO)
-        usadas = _llamadas_hoy()
+        tope = db_config.value(self._clave_tope, self._tope_defecto)
+        usadas = _llamadas_hoy(self._accion)
         if usadas >= tope:
             raise HubSpotTopeDiario(f"{usadas} llamadas a HubSpot hoy, tope {tope}")
         return token
 
+    def llamadas_restantes(self) -> int:
+        """Cuántas llamadas le quedan hoy a este ámbito. Solo mira la base: sirve para
+        saltarse una pasada entera sin tocar a nadie cuando el cupo ya se acabó."""
+        tope = db_config.value(self._clave_tope, self._tope_defecto)
+        return max(0, tope - _llamadas_hoy(self._accion))
+
     # --- transporte ----------------------------------------------------------------
 
     def _intentar(
-        self, client: httpx.Client, metodo: str, ruta: str, **kwargs
+        self, client: httpx.Client, metodo: str, ruta: str, *, reintentar: bool = True, **kwargs
     ) -> tuple[httpx.Response, int]:
         """Una petición con reintentos ante 429 y 5xx. Devuelve la última respuesta.
 
         Un fallo de red se reintenta igual: HubSpot corta conexiones de vez en cuando y
         volver a intentarlo es más barato que dar por perdida una sincronización.
+        `reintentar=False` hace un solo intento: para lo que no se puede repetir a
+        ciegas (crear una nota tras un timeout de lectura puede crearla dos veces).
         """
+        maximo = _MAX_INTENTOS if reintentar else 1
         espera = _ESPERA_INICIAL
         ultimo: Exception | None = None
-        for intento in range(1, _MAX_INTENTOS + 1):
+        for intento in range(1, maximo + 1):
             try:
                 response = client.request(metodo, ruta, **kwargs)
             except httpx.HTTPError as exc:
                 ultimo = exc
-                if intento == _MAX_INTENTOS:
+                if intento == maximo:
                     break
                 _dormir(_espera(None, espera))
                 espera *= 2
                 continue
             if response.status_code == 429 or response.status_code >= 500:
-                if intento == _MAX_INTENTOS:
+                if intento == maximo:
                     return response, intento
                 _dormir(_espera(response, espera))
                 espera *= 2
                 continue
             return response, intento
-        raise HubSpotError(f"HubSpot no responde en {ruta}: {type(ultimo).__name__}") from ultimo
+        raise HubSpotError(
+            f"HubSpot no responde en {ruta}: {type(ultimo).__name__}",
+            # Si no se llegó ni a conectar, la petición no salió: no se escribió nada.
+            sin_enviar=isinstance(ultimo, _SIN_CONEXION),
+        ) from ultimo
 
     def _llamar(
         self,
         metodo: str,
         ruta: str,
         *,
-        accion: str = ACCION_LLAMADA,
+        accion: str | None = None,
         guardado: bool = True,
         tolerar_404: bool = False,
+        reintentar: bool = True,
         **kwargs,
     ) -> dict | None:
         """Una llamada a HubSpot, con su fila en el ledger pase lo que pase.
@@ -393,11 +453,14 @@ class HubSpot:
         y que tienen que funcionar con el interruptor apagado.
         """
         token = self._antes_de_llamar() if guardado else (self._token_fijo or _token())
+        accion = accion or self._accion
 
         registro = {"metodo": metodo, "ruta": ruta}
         try:
             with _cliente(token) as client:
-                response, intentos = self._intentar(client, metodo, ruta, **kwargs)
+                response, intentos = self._intentar(
+                    client, metodo, ruta, reintentar=reintentar and self._reintentar, **kwargs
+                )
         except HubSpotError as exc:
             ledger.record_action(accion, registro, {"error": type(exc).__name__})
             raise
@@ -416,15 +479,21 @@ class HubSpot:
             # comprobación manual sería ruido.
             if guardado:
                 self._rechazo(response.status_code, ruta)
-            raise HubSpotError(f"HubSpot rechazó la llave (HTTP {response.status_code}) en {ruta}")
+            raise HubSpotError(
+                f"HubSpot rechazó la llave (HTTP {response.status_code}) en {ruta}",
+                status=response.status_code,
+            )
         if response.status_code == 429:
             raise HubSpotRateLimit(
-                f"HubSpot sigue limitando después de {intentos} intentos en {ruta}"
+                f"HubSpot sigue limitando después de {intentos} intentos en {ruta}", status=429
             )
         if response.status_code == 404 and tolerar_404:
             return None
         if response.status_code >= 400:
-            raise HubSpotError(f"HubSpot respondió HTTP {response.status_code} en {ruta}")
+            raise HubSpotError(
+                f"HubSpot respondió HTTP {response.status_code} en {ruta}",
+                status=response.status_code,
+            )
 
         _exito()
         return cuerpo if isinstance(cuerpo, dict) else {}
@@ -576,6 +645,20 @@ class HubSpot:
         cuerpo = self._llamar("POST", "/crm/v3/objects/companies", json={"properties": limpias})
         return _id_obligatorio(cuerpo, "empresa")
 
+    def crear_empresa(self, dominio: str, propiedades: dict | None = None) -> str:
+        """Crea la empresa SIN buscarla antes: para quien ya la buscó y no estaba.
+
+        Nunca actualiza una que exista, que es justo para lo que sirve: quien solo
+        llama a `buscar_empresa_por_dominio` y a esto no puede modificar una empresa
+        del equipo. Y se ahorra la segunda búsqueda de `crear_o_actualizar_empresa`.
+        """
+        dominio = normalizar_dominio(dominio)
+        if not dominio:
+            raise HubSpotError("hace falta un dominio para crear una empresa", sin_enviar=True)
+        limpias = _limpiar_propiedades({**(propiedades or {}), "domain": dominio})
+        cuerpo = self._llamar("POST", "/crm/v3/objects/companies", json={"properties": limpias})
+        return _id_obligatorio(cuerpo, "empresa")
+
     # --- contactos -----------------------------------------------------------------
 
     def buscar_contacto_por_email(self, email: str) -> str | None:
@@ -617,6 +700,16 @@ class HubSpot:
         cuerpo = self._llamar("POST", "/crm/v3/objects/contacts", json={"properties": limpias})
         return _id_obligatorio(cuerpo, "contacto")
 
+    def crear_contacto(self, email: str, propiedades: dict | None = None) -> str:
+        """Crea el contacto SIN buscarlo antes. Mismo trato que `crear_empresa`: nunca
+        toca a uno que exista (HubSpot responde 409 si el correo ya está)."""
+        email = normalizar_email(email)
+        if not email:
+            raise HubSpotError("hace falta un correo para crear un contacto", sin_enviar=True)
+        limpias = _limpiar_propiedades({**(propiedades or {}), "email": email})
+        cuerpo = self._llamar("POST", "/crm/v3/objects/contacts", json={"properties": limpias})
+        return _id_obligatorio(cuerpo, "contacto")
+
     # --- relaciones ----------------------------------------------------------------
 
     def asociar_contacto_con_empresa(self, contact_id: str, company_id: str) -> None:
@@ -633,31 +726,44 @@ class HubSpot:
         )
 
     def crear_nota(
-        self, texto: str, contact_id: str | None = None, company_id: str | None = None
+        self,
+        texto: str,
+        contact_id: str | None = None,
+        company_id: str | None = None,
+        *,
+        momento: datetime | None = None,
+        reintentar: bool = True,
     ) -> str:
         """Una nota con el research, colgada del contacto, de la empresa o de los dos.
 
         Una nota suelta no la ve nadie: hace falta al menos un objeto al que asociarla.
         El texto no entra en el ledger -- habla de una persona concreta.
+
+        `momento` es la hora que HubSpot enseña en la nota (sin él, ahora).
+        `reintentar=False` no repite el POST tras un timeout o un 5xx: ahí no se sabe
+        si la nota se creó, y repetirlo a ciegas puede dejar dos.
         """
         texto = str(texto or "").strip()
         if not texto:
-            raise HubSpotError("una nota vacía no aporta nada al CRM")
+            raise HubSpotError("una nota vacía no aporta nada al CRM", sin_enviar=True)
         asociaciones = []
         if contact_id:
             asociaciones.append(_asociacion(_id_valido(contact_id, "contacto"), NOTA_A_CONTACTO))
         if company_id:
             asociaciones.append(_asociacion(_id_valido(company_id, "empresa"), NOTA_A_EMPRESA))
         if not asociaciones:
-            raise HubSpotError("una nota necesita un contacto o una empresa a la que asociarse")
+            raise HubSpotError(
+                "una nota necesita un contacto o una empresa a la que asociarse", sin_enviar=True
+            )
         cuerpo = self._llamar(
             "POST",
             "/crm/v3/objects/notes",
+            reintentar=reintentar,
             json={
                 "properties": {
                     "hs_note_body": texto[:_TEXTO_MAX],
                     # Sin marca de tiempo HubSpot rechaza la nota.
-                    "hs_timestamp": _ahora_utc().isoformat(),
+                    "hs_timestamp": (momento or _ahora_utc()).isoformat(),
                 },
                 "associations": asociaciones,
             },
@@ -827,7 +933,8 @@ def _id_valido(valor: object, que: str) -> str:
     """Los ids de HubSpot son numéricos; van dentro de la URL, así que se comprueban."""
     texto = str(valor or "").strip()
     if not texto.isdigit():
-        raise HubSpotError(f"id de {que} de HubSpot inválido: {texto!r}")
+        # Se comprueba antes de llamar: con un id así no ha salido ninguna petición.
+        raise HubSpotError(f"id de {que} de HubSpot inválido: {texto!r}", sin_enviar=True)
     return texto
 
 
