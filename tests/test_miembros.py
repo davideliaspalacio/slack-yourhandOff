@@ -139,10 +139,50 @@ def test_joining_one_more_channel_does_not_make_someone_new(conn, reader):
     assert filas() == []
 
 
-def test_someone_we_already_have_on_file_is_not_new(conn, reader):
-    ficha()
+def test_someone_we_already_researched_is_not_new(conn, reader):
+    """Conocida es quien ya se investigó: tiene dossier, o su ficha pasó de `nuevo`."""
+    ficha(dossier={"encaje_handoff": {"puntuacion": 1}})
     entra(reader)
     assert filas() == []
+
+
+@pytest.mark.parametrize("estado", ["investigado", "incompleto", "contactado", "descartado"])
+def test_a_prospect_row_past_new_is_not_new(conn, reader, estado):
+    ficha(state=estado)
+    entra(reader)
+    assert filas() == []
+
+
+@pytest.mark.parametrize("status", ["hecho", "fallido"])
+def test_someone_with_a_finished_research_is_not_new(conn, reader, status):
+    queue.enqueue("UDANA", "mensaje")
+    db.execute("update research_jobs set status = %s, finished_at = now()", (status,))
+    entra(reader)
+    assert filas() == []
+
+
+def test_a_bare_prospect_row_made_by_an_alert_does_not_cost_the_welcome(conn, reader, slack):
+    """Entró y escribió enseguida: su alerta salió antes de que el padrón la viera, y al
+    publicarse le creó la ficha (`signals/ficha.py`). Esa fila -- `nuevo`, sin dossier --
+    no la hace conocida: sigue siendo nueva y tiene su bienvenida. Y no se le abre un
+    segundo research: ya tiene el de su mensaje."""
+    from handoff_agent.signals import ficha as fichas
+
+    queue.enqueue("UDANA", "mensaje")
+    creada = fichas.asegurar("UDANA", reader).persona
+    assert (creada["state"], creada["full_name"]) == ("nuevo", "Dana Reyes")
+
+    entra(reader)
+    assert [f["slack_user_id"] for f in filas()] == ["UDANA"]
+    trabajos = db.fetch_all("select reason from research_jobs where slack_user_id = 'UDANA'")
+    assert [t["reason"] for t in trabajos] == ["mensaje"]
+
+    research_hecho()
+    assert miembros.publicar_pendientes(reader) == 1
+    assert "NEW MEMBER" in slack[0]["json"] and "*Dana Reyes*" in slack[0]["json"]
+    # Sus botones son los de la ficha que ya había: no se crea otra.
+    assert f'"value": "{creada["id"]}"' in slack[0]["json"]
+    assert db.fetch_one("select count(*) as n from prospects")["n"] == 1
 
 
 def test_joining_several_channels_at_once_is_one_new_member(conn, reader, slack):

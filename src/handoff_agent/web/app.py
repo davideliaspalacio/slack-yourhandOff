@@ -241,28 +241,46 @@ def _con_botones_de_estado(block: dict) -> bool:
     )
 
 
-def _poner_nombre(blocks: list, hasta: int, person: dict | None) -> None:
+def _texto_de(block: dict) -> str | None:
+    texto = block.get("text")
+    cuerpo = texto.get("text") if isinstance(texto, dict) else None
+    return cuerpo if isinstance(cuerpo, str) else None
+
+
+def _poner_nombre(blocks: list, pulsada: int | None, person: dict | None) -> None:
     """Si la tarjeta salió sin nombre (`card.SIN_NOMBRE`: Slack no contestó por el perfil
     al publicarla) y ya se sabe, lo pone. Es el momento en que la tarjeta se reescribe,
     así que es cuando puede corregirse.
 
-    Busca hacia atrás desde la fila pulsada (`hasta`) y se para en la fila de botones
-    anterior: en una tarjeta con varias personas, lo que hay más arriba es de otra. Solo
-    toca la marca exacta en negrita que pinta `card.nombre_visible`, y el nombre entra
-    escapado y recortado por la misma función."""
+    Solo mira DOS bloques, los únicos donde puede estar el nombre de quien se pulsó:
+
+    - el bloque con su nombre en una tarjeta de varias personas (la alerta de un hilo):
+      el primero por encima de su fila de botones que no sea su cita. Ahí se para, lleve
+      la marca o no: lo que hay más arriba es de otra persona, y buscar más lejos le
+      pondría este nombre a quien no es (alguien del mismo hilo que salió sin nombre y
+      sin fila propia);
+    - la cabecera (el primer bloque), que es donde va el nombre en todas las tarjetas de
+      una sola persona. En la de un hilo la cabecera no lleva ningún nombre.
+
+    Solo toca la marca exacta en negrita que pinta `card.nombre_visible`, y el nombre
+    entra escapado y recortado por la misma función."""
     nombre = (person or {}).get("full_name")
     if not isinstance(nombre, str) or not nombre.strip():
         return
     marca = f"*{card.SIN_NOMBRE}*"
-    for i in range(min(hasta, len(blocks)) - 1, -1, -1):
-        block = blocks[i]
-        if _es_acciones(block) or str(block.get("block_id") or "").startswith(card.BLOQUE_HECHO):
-            return
-        texto = block.get("text")
-        cuerpo = texto.get("text") if isinstance(texto, dict) else None
-        if isinstance(cuerpo, str) and marca in cuerpo:
+    candidatos = [0]
+    if pulsada is not None:
+        for i in range(min(pulsada, len(blocks)) - 1, -1, -1):
+            cuerpo = _texto_de(blocks[i])
+            if blocks[i].get("type") == "section" and (cuerpo or "").startswith(">"):
+                continue  # su cita
+            candidatos.insert(0, i)
+            break
+    for i in candidatos:
+        cuerpo = _texto_de(blocks[i]) if i < len(blocks) else None
+        if blocks and blocks[i].get("type") == "section" and cuerpo and marca in cuerpo:
             nuevo = cuerpo.replace(marca, f"*{card.nombre_visible(nombre)}*", 1)
-            blocks[i] = {**block, "text": {**texto, "text": nuevo}}
+            blocks[i] = {**blocks[i], "text": {**blocks[i]["text"], "text": nuevo}}
             return
 
 
@@ -284,10 +302,10 @@ def _repaint(
 
     Una tarjeta con varias personas (la alerta de un hilo) lleva una fila por persona.
     Ahí solo se cambia por la nota la fila pulsada (`block_id` es el que Slack manda con
-    el clic), en su sitio, y las demás siguen con sus botones; la marca de prioridad no
-    se quita hasta que no queda ninguna persona por atender. Si no se reconoce la fila
-    -- tarjetas antiguas, o una entrada rara -- se hace lo de siempre: fuera todos los
-    botones y la nota al final."""
+    el clic), en su sitio, y las demás siguen como estaban -- también la de alguien que
+    solo tiene enlaces; la marca de prioridad no se quita hasta que no queda ninguna
+    persona por atender. Si no se reconoce la fila -- tarjetas antiguas, o una entrada
+    rara -- se hace lo de siempre: fuera todos los botones y la nota al final."""
     if message is None:
         return
     blocks = [b for b in (message.get("blocks") or []) if isinstance(b, dict)]
@@ -299,21 +317,20 @@ def _repaint(
             (i for i, b in enumerate(blocks) if _es_acciones(b) and b.get("block_id") == block_id),
             None,
         )
-    # ¿Es una tarjeta de varias personas? Lo es si hay otra fila de persona, con sus
-    # botones o ya cambiada por su nota.
+    # ¿Es una tarjeta de varias personas? Lo es si hay otra fila además de la pulsada:
+    # con botones (aunque sean solo enlaces) o ya cambiada por su nota.
     varias = pulsada is not None and any(
         i != pulsada
-        and str(b.get("block_id") or "").startswith((card.BLOQUE_PERSONA, card.BLOQUE_HECHO))
+        and (_es_acciones(b) or str(b.get("block_id") or "").startswith(card.BLOQUE_HECHO))
         for i, b in enumerate(blocks)
     )
+    _poner_nombre(blocks, pulsada, person)
     if varias:
-        _poner_nombre(blocks, pulsada, person)
         nota["block_id"] = card.BLOQUE_HECHO + block_id[len(card.BLOQUE_PERSONA) :]
         blocks[pulsada] = nota
         if not any(_con_botones_de_estado(b) for b in blocks):
             _quitar_prioridad(blocks)
     else:
-        _poner_nombre(blocks, len(blocks) if pulsada is None else pulsada, person)
         blocks = [b for b in blocks if not _es_acciones(b)]
         _quitar_prioridad(blocks)
         blocks.append(nota)

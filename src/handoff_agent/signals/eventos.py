@@ -262,7 +262,12 @@ def _con_ficha(fila: dict, reader) -> dict | None:
         return None
     fila = {**fila, "empresa_perfil": dato.empresa}
     if dato.persona is not None:
-        fila["full_name"] = fila.get("full_name") or dato.nombre
+        # La fila del evento trae los datos de la ficha solo si el evento ya estaba
+        # enlazado a ella al apuntarse. Si la ficha llegó después (la creó una alerta en
+        # esta misma vuelta, o el research entre que se apuntó y se publica), se toman de
+        # aquí: si no, el aviso perdía la empresa y la búsqueda de LinkedIn sus enlaces.
+        for campo in ("full_name", "company_name", "company_name_override", "research_links"):
+            fila[campo] = fila.get(campo) or dato.persona.get(campo)
         if not fila.get("prospect_id"):
             fila["prospect_id"] = dato.prospect_id
             # El evento se apuntó antes de que hubiera ficha: se enlaza ahora, para que

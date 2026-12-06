@@ -14,10 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from handoff_agent import db
-from handoff_agent.delivery import card, slack_writer
+from handoff_agent.delivery import alerta_card, card, slack_writer
 from handoff_agent.ingest import watcher
 from handoff_agent.signals import alertas, eventos, miembros
 from handoff_agent.slack_client import SlackUnavailable
+from handoff_agent.tools import prospects
 from handoff_agent.web import app as web_app
 from tests.slack_fakes import FakeReader
 from tests.test_web_buttons import CHANNEL, SECRET, _post
@@ -277,8 +278,6 @@ def test_a_card_posted_without_a_name_gets_it_when_it_is_next_updated(conn, slac
     assert "*A club member*" in cabecera(aviso["blocks"])
     assert textos(filas(aviso["blocks"])[0]) == FILA_COMPLETA
     # Lo que hace el research al leer el perfil (`research/worker.py`).
-    from handoff_agent.tools import prospects
-
     prospects.upsert_prospect("UDANA", full_name="Dana <!channel> Reyes")
     pulsar(client, aviso, "contactado")
     (repintado,) = slack.repintados
@@ -360,3 +359,83 @@ def test_an_old_card_without_block_ids_is_repainted_as_before(conn, slack, lecto
     assert filas(repintado["blocks"]) == []
     assert "Marked as contacted" in nota(repintado["blocks"])
     assert ficha("UDANA")["state"] == "contactado"
+
+
+# ---------------------------------------------------------------------------------
+# En un hilo, lo de una persona no toca a la de al lado
+# ---------------------------------------------------------------------------------
+
+
+def hilo_con_alguien_sin_ficha(permalink_del_primero):
+    """Una alerta de hilo en la que el primero salió sin ficha -- no debería pasar, pero
+    la tarjeta lo admite --: dice "A club member" y no tiene fila propia, o solo la del
+    enlace. La segunda es Mike, con su ficha y su fila entera."""
+    mike = prospects.upsert_prospect("UMIKE", full_name="Mike Black")
+    blocks = alerta_card.build_hilo(
+        "Anyone recommend a recruiting agency?",
+        [
+            {
+                "senal": {"slack_user_id": "UX", "tipo": "reclutamiento", "cita": "we need it"},
+                "person": None,
+                "permalink": permalink_del_primero,
+            },
+            {
+                "senal": {"slack_user_id": "UMIKE", "tipo": "reclutamiento", "cita": "same here"},
+                "person": mike,
+                "permalink": "https://fake.slack.com/archives/C1/p2",
+            },
+        ],
+        prioridad="ahora",
+    )
+    return {"blocks": json.loads(json.dumps(blocks))}, mike
+
+
+def test_a_click_never_puts_that_persons_name_on_someone_else(conn, slack, client):
+    """El primero no tiene fila de botones que marque dónde acaba lo suyo: buscando hacia
+    arriba desde la fila de Mike se llegaba a su "A club member" y se le ponía "Mike
+    Black". La búsqueda se para en el bloque con el nombre de quien se pulsó."""
+    aviso, _ = hilo_con_alguien_sin_ficha(None)
+    assert len(filas(aviso["blocks"])) == 1
+    pulsar(client, aviso, "contactado")
+    repintado = json.dumps(slack.repintados[0]["blocks"])
+    assert repintado.count("*A club member*") == 1
+    assert repintado.count("Mike Black") == 1
+
+
+def test_a_click_keeps_the_link_only_row_of_someone_else(conn, slack, client):
+    """El primero solo tiene el enlace a su respuesta. Pulsar a Mike no se lo lleva: su
+    fila queda donde estaba y la nota ocupa el sitio de la de Mike."""
+    aviso, mike = hilo_con_alguien_sin_ficha("https://fake.slack.com/archives/C1/p1")
+    del_primero, de_mike = filas(aviso["blocks"])
+    assert textos(del_primero) == ["View original message"]
+    posicion = aviso["blocks"].index(de_mike)
+    pulsar(client, aviso, "descartar", fila=de_mike)
+    repintado = slack.repintados[0]["blocks"]
+    assert filas(repintado) == [del_primero]
+    assert repintado[posicion]["type"] == "context"
+    assert repintado[posicion]["block_id"] == f"hecho:{mike['id']}"
+    assert "Discarded" in repintado[posicion]["elements"][0]["text"]
+    assert json.dumps(repintado).count("*A club member*") == 1
+    # Ya no queda nadie a quien marcar: fuera la marca de prioridad.
+    assert cabecera(repintado).startswith("🗣️ *THEY ASKED")
+
+
+def test_the_name_goes_only_to_the_person_clicked_when_both_lack_it(conn, slack, client):
+    """Dos personas publicadas sin nombre; el research ya se lo puso a las dos. Cada clic
+    pone el suyo, en su bloque."""
+    dana = prospects.upsert_prospect("UDANA")
+    mike = prospects.upsert_prospect("UMIKE")
+    blocks = alerta_card.build_hilo(
+        "Anyone?",
+        [
+            {"senal": {"tipo": "ventas", "cita": "we need it"}, "person": dana, "permalink": None},
+            {"senal": {"tipo": "ventas", "cita": "us too"}, "person": mike, "permalink": None},
+        ],
+    )
+    aviso = {"blocks": json.loads(json.dumps(blocks))}
+    prospects.upsert_prospect("UDANA", full_name="Dana Reyes")
+    prospects.upsert_prospect("UMIKE", full_name="Mike Black")
+    pulsar(client, aviso, "contactado", fila=filas(aviso["blocks"])[1])
+    repintado = slack.repintados[0]["blocks"]
+    nombres = [b["text"]["text"] for b in repintado if b["type"] == "section"][2::2]
+    assert nombres == ["*A club member*", "*Mike Black*"]

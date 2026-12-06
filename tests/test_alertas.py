@@ -361,7 +361,7 @@ def test_without_a_reader_the_person_still_gets_a_prospect_row_and_the_buttons(c
     assert ficha_de("UNEW") is not None
 
 
-def test_a_known_person_with_a_name_costs_no_profile_call(conn, slack):
+def test_a_known_person_with_a_name_and_a_company_costs_no_profile_call(conn, slack):
     llamadas = []
 
     class Espia(FakeReader):
@@ -370,9 +370,33 @@ def test_a_known_person_with_a_name_costs_no_profile_call(conn, slack):
             return super().user_profile(user_id)
 
     persona("U1")
+    db.execute("update prospects set company_name = 'Acme' where slack_user_id = 'U1'")
     senal(user="U1")
     assert alertas.publicar_pendientes(Espia()) == 1
     assert llamadas == []
+    assert "*Ana* — Acme" in slack[0]["json"]
+
+
+def test_a_named_person_without_a_company_gets_it_from_the_slack_title(conn, slack):
+    """La ficha la creó otro aviso hace un momento: tiene nombre, pero la empresa aún no
+    (la pone el research). Se lee el perfil una vez, solo para pintarla: ni se guarda ni
+    se toca el nombre que ya había."""
+    llamadas = []
+
+    class Espia(FakeReader):
+        def user_profile(self, user_id):
+            llamadas.append(user_id)
+            return super().user_profile(user_id)
+
+    lector = Espia()
+    lector.add_profile("U1", "Otro Nombre", title="COO at Northwind")
+    persona("U1")
+    senal(user="U1")
+    assert alertas.publicar_pendientes(lector) == 1
+    assert llamadas == ["U1"]
+    assert "*Ana* — Northwind" in slack[0]["json"]
+    guardada = ficha_de("U1")
+    assert (guardada["full_name"], guardada["company_name"]) == ("Ana", None)
 
 
 def test_a_prospect_row_without_a_name_gets_it_from_the_profile(conn, slack):

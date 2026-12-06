@@ -69,12 +69,26 @@ def _inicio_del_dia(ahora: datetime) -> datetime:
 
 
 def _ya_estaba(slack_user_id: str, channel_id: str) -> bool:
-    """Si a esta persona ya se la conocía: tiene ficha, o figura en el último padrón de
-    otro canal vigilado. Entrar en un canal más no la convierte en miembro nuevo."""
+    """Si a esta persona ya se la conocía: ya se la investigó, o figura en el último
+    padrón de otro canal vigilado. Entrar en un canal más no la convierte en miembro nuevo.
+
+    "Ya se la investigó" no es "tiene fila en `prospects`": desde que los avisos crean la
+    ficha antes de publicarse (`signals/ficha.py`), quien entra y escribe enseguida tiene
+    una fila recién hecha -- estado `nuevo`, sin dossier -- minutos antes de que el padrón
+    lo vea, y con la regla de antes se quedaba sin bienvenida. Cuenta como conocida quien
+    tiene un dossier, una ficha que ya pasó de `nuevo`, o un research terminado (saliera
+    como saliera). Un research todavía abierto no cuenta: es justo el de quien escribió
+    antes de que se viera su alta, que es igual de nuevo."""
     return (
         db.fetch_one(
             """
-            select 1 as hay from prospects where slack_user_id = %(uid)s
+            select 1 as hay from prospects p
+             where p.slack_user_id = %(uid)s
+               and (p.state <> 'nuevo'
+                    or exists (select 1 from dossiers d where d.prospect_id = p.id))
+            union all
+            select 1 from research_jobs j
+             where j.slack_user_id = %(uid)s and j.status in ('hecho', 'fallido')
             union all
             select 1 from (
                 select distinct on (channel_id) members

@@ -14,6 +14,16 @@ type Fila = {
 // la base): todos menos 'descartado'.
 const ACTIVOS = "activos";
 
+// Desde que los avisos crean la ficha antes de publicarse (`signals/ficha.py` en el
+// worker), hay filas recién hechas: estado "nuevo", sin dossier y, si Slack no dio el
+// perfil, sin nombre. Una fila sin nombre y sin dossier no tiene nada que enseñar, así
+// que solo sale con "All people" (todos=1); en cuanto el research le pone nombre o
+// dossier aparece sola. Quien tiene nombre pero aún no dossier sí sale, diciendo que su
+// research está pendiente en vez de dejar huecos.
+const SIN_NOMBRE = "Unnamed member";
+const PENDIENTE = "Research pending";
+const nombreDe = (p: Fila) => p.full_name?.trim() || null;
+
 export default async function Personas(props: PageProps<"/personas">) {
   const params = (await props.searchParams) as Record<string, string | undefined>;
   const porDefecto = !params.estado && !params.encaje && !params.todos;
@@ -32,8 +42,9 @@ export default async function Personas(props: PageProps<"/personas">) {
   if (estado === ACTIVOS) query = query.neq("state", "descartado");
   else if (estado) query = query.eq("state", estado);
   const { data, error } = await query;
-  const filas = ((data ?? []) as unknown as Fila[]).filter((p) =>
-    encaje ? Number(p.dossiers[0]?.puntuacion ?? -1) >= Number(encaje) : true);
+  const filas = ((data ?? []) as unknown as Fila[])
+    .filter((p) => (encaje ? Number(p.dossiers[0]?.puntuacion ?? -1) >= Number(encaje) : true))
+    .filter((p) => params.todos || p.dossiers.length > 0 || nombreDe(p) !== null);
 
   // Cada chip es un interruptor: pulsar el activo lo quita. Sin filtros queda
   // "todos=1", porque una URL sin nada volvería a la vista por defecto.
@@ -77,13 +88,19 @@ export default async function Personas(props: PageProps<"/personas">) {
         </thead>
         <tbody>
           {filas.map((p) => {
+            const conDossier = p.dossiers.length > 0;
             const fit = p.dossiers[0]?.puntuacion;
             return (
               <tr key={p.id}>
-                <td><Link href={`/personas/${p.id}`}>{p.full_name ?? p.slack_user_id}</Link></td>
-                <td>{empresaVisible(p.company_name) ?? <span className="muted">—</span>}</td>
+                <td><Link href={`/personas/${p.id}`}>{nombreDe(p) ?? SIN_NOMBRE}</Link></td>
+                <td>
+                  {empresaVisible(p.company_name)
+                    ?? <span className="muted">{conDossier ? "—" : PENDIENTE}</span>}
+                </td>
                 <td><span className={`pill ${p.state}`}>{estadoLabel(p.state)}</span></td>
-                <td className={fit ? `fit-${fit}` : "muted"}>{fit ? `${fit}/3` : "no dossier"}</td>
+                <td className={fit ? `fit-${fit}` : "muted"}>
+                  {fit ? `${fit}/3` : conDossier ? "no fit score" : PENDIENTE}
+                </td>
                 <td className="muted">{fecha(p.updated_at)}</td>
               </tr>
             );
@@ -96,18 +113,26 @@ export default async function Personas(props: PageProps<"/personas">) {
 
       <div className="cards only-narrow">
         {filas.map((p) => {
+          const conDossier = p.dossiers.length > 0;
           const fit = p.dossiers[0]?.puntuacion;
+          const empresa = empresaVisible(p.company_name);
           return (
             <Link key={p.id} href={`/personas/${p.id}`} className="card person tap">
               <div className="head">
-                <span className="name">{p.full_name ?? p.slack_user_id}</span>
+                <span className="name">{nombreDe(p) ?? SIN_NOMBRE}</span>
                 <span className={`pill ${p.state}`}>{estadoLabel(p.state)}</span>
               </div>
               <div className="muted">
-                {empresaVisible(p.company_name) ?? "—"} ·{" "}
-                <span className={fit ? `fit-${fit}` : ""}>
-                  {fit ? `Fit ${fit}/3` : "no dossier"}
-                </span>
+                {conDossier ? (
+                  <>
+                    {empresa ?? "—"} ·{" "}
+                    <span className={fit ? `fit-${fit}` : ""}>
+                      {fit ? `Fit ${fit}/3` : "no fit score"}
+                    </span>
+                  </>
+                ) : (
+                  <>{empresa ? `${empresa} · ` : ""}{PENDIENTE}</>
+                )}
               </div>
             </Link>
           );

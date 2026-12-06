@@ -79,22 +79,31 @@ def _perfil(slack_user_id: str, reader):
 def asegurar(slack_user_id: str, reader, persona: dict | None = None) -> Ficha:
     """La ficha de `slack_user_id`, creada o completada si hacía falta. Nunca lanza.
 
-    `persona` es la fila si quien llama ya la tiene leída; si no, se lee aquí. Con ficha
-    y nombre no se habla con Slack. Sin alguna de las dos cosas se lee el perfil una vez
-    y se guarda lo que diga."""
+    `persona` es la fila si quien llama ya la tiene leída; si no, se lee aquí. Con
+    ficha, nombre y empresa no se habla con Slack. Si falta algo se lee el perfil una vez:
+
+    - sin ficha o sin nombre, se guarda lo que diga (y un bot no llega a tener ficha);
+    - con nombre pero sin empresa -- la ficha la creó hace un momento otro aviso y el
+      research aún no llegó --, solo se saca la empresa del título, como pista para
+      pintar. No se guarda ni se toca la fila."""
     try:
         if persona is None:
             persona = db.fetch_one(
                 "select * from prospects where slack_user_id = %s", (slack_user_id,)
             )
-        if persona is not None and _texto(persona.get("full_name")):
+        con_nombre = persona is not None and bool(_texto(persona.get("full_name")))
+        if con_nombre and (
+            _texto(persona.get("company_name_override")) or _texto(persona.get("company_name"))
+        ):
             return Ficha(persona)
 
         perfil = _perfil(slack_user_id, reader)
+        empresa = company_from_title(perfil.title) if perfil is not None else None
+        if con_nombre:
+            return Ficha(persona, empresa=empresa)
         if perfil is not None and (perfil.is_bot or perfil.deleted):
             return Ficha(persona, es_bot=True)
         nombre = _texto(perfil.real_name) if perfil is not None else None
-        empresa = company_from_title(perfil.title) if perfil is not None else None
         if persona is None or nombre:
             # El mismo camino que el research. El correo del perfil se guarda igual que
             # allí (0035): es lo que evita duplicar el contacto en HubSpot más adelante.

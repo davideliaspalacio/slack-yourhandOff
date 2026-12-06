@@ -711,3 +711,90 @@ def test_a_failed_post_does_not_use_up_the_cap(conn, lector, slack, monkeypatch,
     fila = filas(eventos.MENCION)[0]
     assert fila["estado"] == "pendiente" and fila["publicado_at"] is None
     assert eventos.publicar_pendientes(lector) == 1
+
+
+# ---------------------------------------------------------------------------------
+# La ficha llegó después de apuntarse el evento: sus datos no se pierden
+# ---------------------------------------------------------------------------------
+
+
+class LectorEspia(FakeReader):
+    """Un lector que apunta a quién se le pidió el perfil."""
+
+    def __init__(self, owner):
+        super().__init__(owner=owner)
+        self.perfiles_pedidos = []
+
+    def user_profile(self, user_id):
+        self.perfiles_pedidos.append(user_id)
+        return super().user_profile(user_id)
+
+
+def test_an_alert_that_made_the_prospect_row_first_does_not_cost_the_intro_its_company(
+    conn, slack, restore_config, monkeypatch
+):
+    """Se presenta diciendo que necesita gente: en la misma vuelta sale primero la alerta
+    de señal, que le crea la ficha (con nombre, sin empresa: esa la pone el research). La
+    presentación que sale después tiene que seguir enseñando la empresa de su título de
+    Slack, como cuando no había ficha."""
+    from handoff_agent.signals import alertas
+
+    con_canal_de_intros(conn)
+    lector = LectorEspia(DUENO)
+    lector.add_profile("UMIKE", "Mike Black", title="CEO at Hauler")
+    ts = mensaje("Hi everyone, we need two dispatchers", canal=CANAL)
+    db.execute(
+        "insert into message_signals (channel_id, ts, detectada, tipo, cita, confianza) "
+        "values (%s, %s, true, 'operaciones', 'we need two dispatchers', 'alta')",
+        (CANAL, ts),
+    )
+    monkeypatch.setattr(alertas.procesar, "procesar_pendientes", list)
+    assert alertas.publicar_pendientes(lector) == 1
+    creada = db.fetch_one("select * from prospects where slack_user_id = 'UMIKE'")
+    assert (creada["full_name"], creada["company_name"]) == ("Mike Black", None)
+
+    assert eventos.publicar_pendientes(lector) == 1
+    # Las dos tarjetas salen por el mismo escritor: la alerta primero, luego la intro.
+    alerta, intro = slack
+    assert "THEY ASKED" in alerta["json"] and "NEW INTRODUCTION" in intro["json"]
+    assert "*Mike Black* — Hauler" in intro["json"]
+    assert "UMIKE" not in intro["json"]
+    assert f'"value": "{creada["id"]}"' in intro["json"]
+
+
+def test_an_event_noted_before_the_prospect_row_takes_what_the_research_found(
+    conn, slack, restore_config
+):
+    """El evento se apuntó cuando aún no había ficha (su `prospect_id` quedó vacío) y no
+    pudo salir enseguida. Para cuando sale, el research ya guardó nombre, empresa y el
+    perfil de LinkedIn: el aviso los usa, y no hace falta preguntarle nada a Slack."""
+    con_canal_de_intros(conn)
+    lector = LectorEspia(DUENO)
+    mensaje("Hi everyone", canal=CANAL)
+    assert eventos.detectar(DUENO) == 1
+    assert db.fetch_one("select prospect_id from eventos_canal")["prospect_id"] is None
+
+    pid = persona(nombre="Mike Black")
+    perfil = "https://www.linkedin.com/in/mike-black"
+    db.execute(
+        "update prospects set company_name = 'Hauler Inc', research_links = %s where id = %s",
+        ([perfil], pid),
+    )
+    assert eventos.publicar_pendientes(lector) == 1
+    assert "*Mike Black* — Hauler Inc" in slack[0]["json"]
+    assert f"<{perfil}|Open their profile>" in slack[0]["json"]
+    assert lector.perfiles_pedidos == []
+    assert str(db.fetch_one("select prospect_id from eventos_canal")["prospect_id"]) == str(pid)
+
+
+def test_a_company_set_by_hand_in_the_panel_still_wins(conn, slack, restore_config):
+    con_canal_de_intros(conn)
+    lector = LectorEspia(DUENO)
+    lector.add_profile("UMIKE", "Mike Black", title="CEO at Hauler")
+    mensaje("Hi everyone", canal=CANAL)
+    eventos.detectar(DUENO)
+    pid = persona(nombre="Mike Black")
+    db.execute("update prospects set company_name_override = 'Hauler Group' where id = %s", (pid,))
+    assert eventos.publicar_pendientes(lector) == 1
+    assert "*Mike Black* — Hauler Group" in slack[0]["json"]
+    assert lector.perfiles_pedidos == []
