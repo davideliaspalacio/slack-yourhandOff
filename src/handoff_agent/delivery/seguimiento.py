@@ -54,9 +54,11 @@ no salen, y todo lo demás funciona exactamente como antes.
 Desde 0052 cada línea del resumen del día lleva su menú (`acciones_linea.py`), y "Already
 replied" hace a mano lo que la detección no puede ver -- una respuesta por teléfono, por
 correo o en persona --: la conversación deja de salir, aquí y en el aviso inmediato,
-hasta que la otra persona vuelva a escribir (`dm_rastro.respondido_a_mano_at` para un
-mensaje directo, `seguimiento_canal.resuelto_ts` para un hilo o una mención). El aviso
-inmediato sigue sin menú.
+hasta que la otra persona vuelva a escribir (`dm_rastro.respondido_a_mano_hasta` para un
+mensaje directo, `seguimiento_canal.resuelto_ts` para un hilo o una mención). La marca
+llega hasta el momento en que se publicó el resumen donde se pulsó, no hasta el clic: lo
+que le escribieran entre medias no lo tenía delante. "Contacted" en la línea de una
+conversación deja además esa misma marca. El aviso inmediato sigue sin menú.
 
 Frenos, como en el resto de la entrega: `seguimiento_activo`, el kill switch,
 el tope mensual, el tope de líneas (`seguimiento_max_por_resumen`) y un único
@@ -359,8 +361,8 @@ def _casos_dm(tipo: str, limite_ts: float, ahora: datetime) -> list[Caso]:
            -- tampoco sale en la foto del día.
            and not r.respondido_con_emoji
            -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
-           and (r.respondido_a_mano_at is null
-                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
+           and (r.respondido_a_mano_hasta is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_hasta)
            and p.state <> 'descartado'
            and (p.sin_tarjeta is null or not p.sin_tarjeta)
          order by r.ultimo_ts::numeric
@@ -451,8 +453,8 @@ def _casos_sin_ficha(ahora: datetime, para_aviso: bool) -> list[Caso]:
            and r.ultimo_ts::numeric > %(desde)s
            and not r.respondido_con_emoji
            -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
-           and (r.respondido_a_mano_at is null
-                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
+           and (r.respondido_a_mano_hasta is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_hasta)
            and (not %(para_aviso)s or r.avisado_ts is null or r.avisado_ts <> r.ultimo_ts)
          order by r.ultimo_ts::numeric
         """,
@@ -514,6 +516,7 @@ def _casos_con_lector(ahora: datetime, reader, para_aviso: bool) -> tuple[list[C
     try:
         if para_aviso:
             seguimiento_canal.limpiar()
+            acciones_linea.limpiar()
         lista = _casos_sin_ficha(ahora, para_aviso)
         owner_id = reader.owner_id()
         return lista + _casos_canal(ahora, owner_id, para_aviso), owner_id
@@ -755,8 +758,8 @@ def _casos_para_avisar(ahora: datetime, extra: list[Caso] | None = None) -> list
                -- Contestar con un 👍 es contestar (0033).
                and not r.respondido_con_emoji
                -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
-               and (r.respondido_a_mano_at is null
-                    or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
+               and (r.respondido_a_mano_hasta is null
+                    or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_hasta)
              order by r.ultimo_ts::numeric
             """,
             {"de": de, "limite": limite_ts, "ahora": ahora, "recordar": recordar},
@@ -818,8 +821,8 @@ def _casos_no_leidos(ahora: datetime) -> list[Caso]:
            -- Contestar con un 👍 es contestar (0033).
            and not r.respondido_con_emoji
            -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
-           and (r.respondido_a_mano_at is null
-                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
+           and (r.respondido_a_mano_hasta is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_hasta)
          order by r.ultimo_ts::numeric
         """,
         {"desde": ahora.timestamp() - NO_LEIDO_HORAS * 3600},

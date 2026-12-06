@@ -29,11 +29,20 @@ Cada línea lleva su menú (0052)
 Cada persona va en su propio bloque con un menú a la derecha (`acciones_linea.py`):
 "Contacted", "Already replied" (solo si la línea es una conversación que espera respuesta
 suya), "Not qualified" y "Discard". El clic lo atiende `web/app.py`, que repinta solo esa
-línea. Lo que cada acción quita de aquí mañana: "Contacted", "Not qualified" y "Discard"
-cambian el estado de la persona, que es lo que miran todas las fuentes de arriba; "Already
-replied" marca la conversación (`seguimiento.py` deja de traerla) hasta que la otra
-persona vuelva a escribir. Sin menú se quedan la credencial, las presentaciones y lo que
-no quepa en los 50 bloques de Slack.
+línea. Lo que cada acción quita de aquí mañana:
+
+- "Not qualified" y "Discard" dejan a la persona `descartado`, y eso la saca de todas las
+  fuentes de arriba.
+- "Contacted" la saca de las personas con tarjeta o "they asked" y de las presentaciones.
+  A los casos del seguimiento les da igual que esté contactada (una conversación que
+  espera sigue esperando), así que en la línea de una conversación "Contacted" la marca
+  además como contestada, igual que "Already replied".
+- "Already replied" marca la conversación (`seguimiento.py` deja de traerla) hasta que la
+  otra persona vuelva a escribir. La marca cubre hasta el momento en que se publicó el
+  resumen, no hasta el clic: lo que llegara entre medias sigue contando.
+
+Sin menú se quedan la credencial, las presentaciones y lo que no quepa en los 50 bloques
+de Slack.
 
 Qué no entra: los miembros nuevos (no hay forma de saber si ya les dio la bienvenida, y
 ante la duda no se recuerda; el correo diario ya los lista) y el "What's new".

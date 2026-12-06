@@ -40,6 +40,8 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .. import db
+
 # El `action_id` del accesorio, sea menú o botón: una sola puerta en `web/app.py`.
 ACTION_ID = "linea_menu"
 
@@ -71,6 +73,8 @@ SIN_CONVERSACION = "sc"
 # Los topes de Slack: 50 bloques por mensaje y 3000 caracteres por `section` (se deja
 # margen, como en el resto de la entrega).
 MAX_BLOQUES = 50
+# Cuántos días se guarda qué líneas de qué mensaje ya están atendidas (ver `limpiar`).
+RETENCION_DIAS = 30
 BLOQUE_CHARS = 2900
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -98,6 +102,23 @@ class Linea:
 
     prospect_id: str | None
     conversacion: str | None
+
+
+def es_respondible(conversacion: str | None) -> bool:
+    """Si es una conversación de verdad -- un mensaje directo, un hilo o una mención --,
+    que se puede dar por contestada. `sc` y `-` no lo son."""
+    return bool(conversacion and _RESPONDIBLE_RE.match(conversacion))
+
+
+def limpiar() -> int:
+    """Borra el apunte de las líneas atendidas de los mensajes de hace más de
+    `RETENCION_DIAS`. Solo sirve para repintar un mensaje cuando alguien pulsa en él, y
+    nadie pulsa en un resumen de hace un mes; si alguien lo hiciera, la acción se
+    aplicaría igual y solo se repintaría esa línea. Devuelve cuántas filas se fueron."""
+    return db.execute(
+        "delete from resumen_lineas_cerradas where created_at < now() - make_interval(days => %s)",
+        (RETENCION_DIAS,),
+    )
 
 
 def conversacion_dm(dm_id: str) -> str:
@@ -133,7 +154,7 @@ def menu(
     opciones: list[tuple[str, str]] = []
     if prospect_id and contactar:
         opciones.append((CONTACTADO, f"{CONTACTADO}{SEP}{prospect_id}"))
-    if responder and conversacion and _RESPONDIBLE_RE.match(conversacion):
+    if responder and es_respondible(conversacion):
         opciones.append((RESPONDIDO, f"{RESPONDIDO}{SEP}{conversacion}"))
     if prospect_id:
         opciones.append((NO_CALIFICA, f"{NO_CALIFICA}{SEP}{prospect_id}"))

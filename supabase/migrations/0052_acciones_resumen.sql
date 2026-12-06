@@ -67,19 +67,27 @@ create trigger prospects_limpia_descarte_motivo
 -- puesta a mano duraría quince minutos. Tampoco se finge un mensaje suyo. Se guarda lo
 -- que pasó: cuándo dijo que ya había contestado, y quién lo dijo.
 --
--- La conversación deja de estar pendiente mientras su último mensaje sea ANTERIOR a esa
--- marca. Si la otra persona vuelve a escribir, el `ultimo_ts` nuevo es posterior y el
+--
+-- Y hasta dónde cubre, que no es lo mismo que cuándo pulsó: `respondido_a_mano_hasta` es
+-- el momento en que se publicó el resumen donde estaba la línea. Lo que él dice haber
+-- contestado es lo que tenía delante; un mensaje que llegó después de publicarse el
+-- resumen y antes del clic no lo vio ahí, y no puede quedar callado por ese clic.
+--
+-- La conversación deja de estar pendiente mientras su último mensaje sea ANTERIOR a ese
+-- corte. Si la otra persona vuelve a escribir, el `ultimo_ts` nuevo es posterior y el
 -- caso vuelve a estar vivo solo, sin que nadie tenga que borrar nada.
 alter table public.dm_rastro
-    add column respondido_a_mano_at  timestamptz,
+    add column respondido_a_mano_at    timestamptz,
     -- El id de Slack (el del Slack de Handoff) de quien pulsó.
-    add column respondido_a_mano_por text;
+    add column respondido_a_mano_por   text,
+    add column respondido_a_mano_hasta timestamptz;
 
 -- En un hilo o una mención de un canal ya existe el mecanismo que hace falta:
 -- `seguimiento_canal.resuelto_ts` (0038), "hasta dónde se sabe que ya contestó". Lo
 -- escribe la comprobación en vivo contra Slack, y lo posterior a esa marca vuelve a
--- contar. La marca a mano escribe ahí mismo el instante del clic; estas dos columnas
--- solo dejan dicho que fue una persona y no Slack quien lo dijo.
+-- contar. La marca a mano escribe ahí mismo su corte (el `ts` del resumen donde se
+-- pulsó, por lo mismo que arriba); estas dos columnas solo dejan dicho que fue una
+-- persona y no Slack quien lo dijo, y cuándo.
 alter table public.seguimiento_canal
     add column resuelto_a_mano_at  timestamptz,
     add column resuelto_a_mano_por text;
@@ -95,13 +103,17 @@ alter table public.seguimiento_canal
 -- Una fila por línea de un mensaje concreto (canal y `ts` del Slack de Handoff): el
 -- resumen puede ir partido en varios mensajes o en varios canales, y cada línea se
 -- encuentra por su propio `block_id` en el mensaje del que vino el clic. Sin texto de
--- nadie: la acción, y quién la pulsó.
+-- nadie: la acción, y quién la pulsó. La primera que se apunta se queda. `ya_descartado`
+-- no es una acción del menú: es un "Contacted" que llegó cuando la persona ya estaba
+-- descartada y no cambió nada. Las filas de más de 30 días se borran solas
+-- (`acciones_linea.limpiar`).
 create table public.resumen_lineas_cerradas (
     channel_id text not null,
     message_ts text not null,
     block_id   text not null check (char_length(block_id) <= 255),
     accion     text not null
-               check (accion in ('contactado', 'respondido', 'no_califica', 'descartar')),
+               check (accion in ('contactado', 'respondido', 'no_califica', 'descartar',
+                                 'ya_descartado')),
     usuario_id text,
     usuario    text,
     created_at timestamptz not null default now(),

@@ -387,13 +387,16 @@ def resolver(pendiente: Pendiente) -> None:
     )
 
 
-def resolver_a_mano(tipo: str, channel_id: str, clave_ts: str, hasta_ts: str, por: str) -> None:
+def resolver_a_mano(
+    tipo: str, channel_id: str, clave_ts: str, hasta_ts: str, por: str | None
+) -> None:
     """ "Already replied" pulsado en el resumen (0052): él dice que ya contestó, por donde
     fuera. Es la misma marca que deja la comprobación en vivo (`resuelto_ts`), puesta en
-    el instante del clic (`hasta_ts`, con la forma de un `ts` de Slack): todo lo anterior
-    queda contestado -- en un hilo pueden esperar varias respuestas, y son todas --, y lo
-    que le escriban después vuelve a contar. La marca nunca retrocede. Además queda dicho
-    que fue una persona, quién y cuándo."""
+    `hasta_ts` -- el `ts` del resumen donde se pulsó, que es lo que él tenía delante --:
+    todo lo anterior queda contestado -- en un hilo pueden esperar varias respuestas, y
+    son todas --, y lo que le escribieran después de publicarse ese resumen sigue
+    contando. La marca nunca retrocede. Además queda dicho que fue una persona, quién y
+    cuándo."""
     db.execute(
         """
         insert into seguimiento_canal

@@ -30,11 +30,13 @@ COLUMNAS = {
     # unas horas. Una marca de tiempo más, igual que las de arriba: sigue sin haber
     # dónde guardar lo que nadie dijo.
     "avisado_at",
-    # `respondido_a_mano_at` y `respondido_a_mano_por` (0052): cuándo dijo, con el menú
-    # del resumen, que ya había contestado, y quién lo pulsó. Una marca de tiempo y un
-    # id de usuario: de lo que se dijeron sigue sin haber dónde guardar nada.
+    # `respondido_a_mano_at`, `_por` y `_hasta` (0052): cuándo dijo, con el menú del
+    # resumen, que ya había contestado, quién lo pulsó y hasta qué momento cubre. Dos
+    # marcas de tiempo y un id de usuario: de lo que se dijeron sigue sin haber dónde
+    # guardar nada.
     "respondido_a_mano_at",
     "respondido_a_mano_por",
+    "respondido_a_mano_hasta",
     # `sin_leer` y `leido_hasta` (0031): lo que `conversations.info` dice de lo no leído.
     # Son marcas, no contenido. El texto vive en `dm_mensajes`, otra tabla, detrás de su
     # propio interruptor; esta sigue sin poder guardar una palabra.

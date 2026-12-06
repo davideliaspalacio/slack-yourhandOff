@@ -70,7 +70,8 @@ def slack(conn, restore_config, monkeypatch):
     apuntes = SimpleNamespace(publicados=[], repintados=[])
 
     def post_card(blocks, text):
-        mensaje = {"ts": f"1700000000.{len(apuntes.publicados) + 1:06d}", "blocks": blocks}
+        # Recién publicado: su `ts` es hasta donde llega un "Already replied".
+        mensaje = {"ts": f"{time.time():.6f}", "blocks": blocks}
         apuntes.publicados.append(mensaje)
         return CHANNEL, mensaje["ts"]
 
@@ -165,6 +166,34 @@ def pulsar(client, mensaje, block_id, etiqueta=None, valor=None, user=AG, channe
         "message": {"ts": mensaje["ts"], "blocks": mensaje["blocks"], "text": "<!channel> x"},
     }
     return enviar(client, payload)
+
+
+def hilo(reader, horas=50.0):
+    """Un hilo que abrió él en el canal. Devuelve el `ts` de su principal."""
+    raiz = ts(horas)
+    db.execute(
+        "insert into slack_messages (channel_id, ts, user_id, text) values (%s, %s, %s, 'hilo')",
+        (CANAL, raiz, OWNER),
+    )
+    reader.post(CANAL, OWNER, "hilo", raiz)
+    return raiz
+
+
+def responde(reader, raiz, horas, user="USUNNY"):
+    """Alguien contesta en ese hilo, y el watcher ya lo ha guardado."""
+    marca = ts(horas)
+    db.execute(
+        "insert into slack_messages (channel_id, ts, user_id, text, thread_ts) "
+        "values (%s, %s, %s, 'r', %s)",
+        (CANAL, marca, user, raiz),
+    )
+    reader.reply(CANAL, raiz, user, "r", marca)
+    return marca
+
+
+def publicado_hace(mensaje, horas):
+    """El mismo mensaje, como si el resumen hubiera salido hace `horas` horas."""
+    return {**mensaje, "ts": ts(horas)}
 
 
 def persona_en_base(pid):
@@ -496,12 +525,56 @@ def test_bringing_someone_back_clears_the_reason(slack, client):
     assert persona_en_base(ada) == {"state": "investigado", "descarte_motivo": None}
 
 
-def test_contacted_after_not_qualified_also_clears_the_reason(slack, client):
+def test_a_stale_menu_cannot_bring_a_discarded_person_back(slack, client):
+    """Alguien la descartó (aquí, desde el panel) y el resumen sigue en pantalla con su
+    menú: "Contacted" no la resucita. No cambia nada, y la línea lo dice."""
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    mensaje = resumen(slack)
+    db.execute(
+        "update prospects set state = 'descartado', descarte_motivo = 'no_califica' where id = %s",
+        (ada,),
+    )
+
+    assert pulsar(client, mensaje, f"ln|{ada}|dm:DADA", "Contacted", user=EVA).status_code == 200
+
+    assert persona_en_base(ada) == {"state": "descartado", "descarte_motivo": "no_califica"}
+    assert pulsaciones() == []
+    assert db.fetch_one("select respondido_a_mano_hasta from dm_rastro") == {
+        "respondido_a_mano_hasta": None
+    }
+    (repintado,) = slack.repintados
+    linea = bloque(repintado, f"ln|{ada}|dm:DADA")
+    assert "accessory" not in linea
+    assert linea["text"]["text"].endswith(
+        "\n↳ _🚫 Already discarded: nothing changed · by <@UEVA>_"
+    )
+
+
+def test_contacted_after_not_qualified_on_the_same_message_changes_nothing(slack, client):
     ada = con_tarjeta()
     mensaje = resumen(slack)
     pulsar(client, mensaje, f"ln|{ada}|-", "Not qualified")
     pulsar(client, mensaje, f"ln|{ada}|-", "Contacted", user=EVA)
-    assert persona_en_base(ada) == {"state": "contactado", "descarte_motivo": None}
+    assert persona_en_base(ada) == {"state": "descartado", "descarte_motivo": "no_califica"}
+    assert [p["payload"]["accion"] for p in pulsaciones()] == ["no_califica"]
+    # La nota sigue siendo la primera.
+    texto = bloque(slack.repintados[-1], f"ln|{ada}|-")["text"]["text"]
+    assert texto.endswith("↳ _🚫 Not qualified: won't show up again · by <@UAG>_")
+
+
+def test_the_card_button_is_not_touched_by_that_rule(slack, client):
+    """La regla es del menú del resumen; el botón de la tarjeta hace lo de siempre."""
+    ada = con_tarjeta(estado="descartado")
+    payload = {
+        "type": "block_actions",
+        "user": AG,
+        "channel": {"id": CHANNEL},
+        "actions": [{"action_id": "contactado", "value": ada}],
+        "message": {"ts": "1.1", "blocks": []},
+    }
+    assert enviar(client, payload).status_code == 200
+    assert persona_en_base(ada)["state"] == "contactado"
 
 
 def test_the_reason_only_takes_a_known_value(conn):
@@ -531,6 +604,10 @@ def test_already_replied_silences_the_dm_and_says_who_and_when(slack, client):
     rastro = db.fetch_one("select * from dm_rastro where dm_id = 'DADA'")
     assert rastro["respondido_a_mano_por"] == "UAG"
     assert abs((datetime.now(UTC) - rastro["respondido_a_mano_at"]).total_seconds()) < 60
+    # Cubre hasta el momento en que se publicó el resumen, que es lo que tenía delante.
+    assert rastro["respondido_a_mano_hasta"].timestamp() == pytest.approx(
+        float(mensaje["ts"]), abs=0.001
+    )
     # No se finge nada: el rastro sigue diciendo que el último mensaje es de ella, y la
     # marca del emoji (que el rastro recalcula solo) no se toca.
     assert (rastro["ultimo_de"], rastro["respondido_con_emoji"]) == ("otro", False)
@@ -609,8 +686,8 @@ def test_already_replied_on_a_mention_and_a_later_mention_reopens_it(reader, sla
     apunte = db.fetch_one("select * from seguimiento_canal")
     assert (apunte["channel_id"], apunte["clave_ts"], apunte["tipo"]) == (CANAL, marca, "mencion")
     assert apunte["resuelto_a_mano_por"] == "UAG" and apunte["resuelto_a_mano_at"] is not None
-    # La marca es el instante del clic: todo lo anterior queda contestado.
-    assert float(apunte["resuelto_ts"]) == pytest.approx(time.time(), abs=60)
+    # La marca es el `ts` del resumen: todo lo anterior a él queda contestado.
+    assert apunte["resuelto_ts"] == mensaje["ts"]
     assert pulsaciones() == [
         {
             "prospect_id": None,
@@ -634,20 +711,9 @@ def test_already_replied_on_a_mention_and_a_later_mention_reopens_it(reader, sla
 def test_already_replied_on_a_thread_covers_every_reply_that_was_waiting(reader, slack, client):
     """En un hilo pueden esperar varias respuestas: "ya contesté" son todas, no la primera."""
     sunny = persona("USUNNY", "Sunny Patel", nota=3)
-    raiz = ts(50)
-    db.execute(
-        "insert into slack_messages (channel_id, ts, user_id, text) values (%s, %s, %s, 'hilo')",
-        (CANAL, raiz, OWNER),
-    )
-    reader.post(CANAL, OWNER, "hilo", raiz)
-    for horas in (30, 28):
-        marca = ts(horas)
-        db.execute(
-            "insert into slack_messages (channel_id, ts, user_id, text, thread_ts) "
-            "values (%s, %s, 'USUNNY', 'r', %s)",
-            (CANAL, marca, raiz),
-        )
-        reader.reply(CANAL, raiz, "USUNNY", "r", marca)
+    raiz = hilo(reader)
+    responde(reader, raiz, 30)
+    responde(reader, raiz, 28)
     mensaje = resumen(slack, reader)
     block_id = f"ln|{sunny}|hilo:{CANAL}:{raiz}"
     assert "(+1 more reply)" in bloque(mensaje, block_id)["text"]["text"]
@@ -656,6 +722,171 @@ def test_already_replied_on_a_thread_covers_every_reply_that_was_waiting(reader,
 
     assert pendientes(1, reader) == ""
     assert pulsaciones()[0]["prospect_id"] == sunny
+
+
+# -- La marca cubre lo que la línea enseñaba, no lo que llegó después ---------------
+
+
+def test_a_dm_that_arrived_after_the_brief_is_still_flagged_after_the_click(slack, client):
+    """El resumen sale a las 8:00. A las 14:00 ella vuelve a escribir. A las 15:00 él
+    pulsa "Already replied" en la línea de las 8:00: lo que contestó es lo de antes, y el
+    mensaje de las 14:00 -- que esa línea nunca enseñó -- sigue esperando."""
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    a_las_8 = publicado_hace(resumen(slack), 7)
+    dms._guardar("DADA", "T0OWNER", "UADA", ts(1), "otro", False)
+
+    assert pulsar(client, a_las_8, f"ln|{ada}|dm:DADA", "Already replied").status_code == 200
+
+    rastro = db.fetch_one("select * from dm_rastro")
+    assert rastro["respondido_a_mano_hasta"].timestamp() == pytest.approx(
+        float(a_las_8["ts"]), abs=0.001
+    )
+    # Quién y cuándo pulsó se guardan aparte del corte.
+    assert rastro["respondido_a_mano_por"] == "UAG"
+    assert abs((datetime.now(UTC) - rastro["respondido_a_mano_at"]).total_seconds()) < 60
+    assert "Ada replied" in pendientes(2)
+    assert [c.nombre for c in seguimiento._casos_para_avisar(datetime.now(UTC) + timedelta(1))] == [
+        "Ada Ruiz"
+    ]
+
+
+def test_a_dm_not_ingested_yet_at_click_time_is_flagged_once_it_arrives(slack, client):
+    """El rastro pasa cada quince minutos: el mensaje de las 14:00 puede no estar aún en
+    la base cuando pulsa. Cuando llegue, cuenta."""
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    a_las_8 = publicado_hace(resumen(slack), 7)
+    pulsar(client, a_las_8, f"ln|{ada}|dm:DADA", "Already replied")
+    assert pendientes(1) == ""
+    dms._guardar("DADA", "T0OWNER", "UADA", ts(1), "otro", False)
+    assert "Ada replied" in pendientes(2)
+
+
+def test_a_thread_reply_that_arrived_after_the_brief_is_still_flagged(reader, slack, client):
+    sunny = persona("USUNNY", "Sunny Patel", nota=3)
+    raiz = hilo(reader)
+    responde(reader, raiz, 30)
+    a_las_8 = publicado_hace(resumen(slack, reader), 7)
+    nueva = responde(reader, raiz, 1)
+
+    pulsar(client, a_las_8, f"ln|{sunny}|hilo:{CANAL}:{raiz}", "Already replied")
+
+    assert db.fetch_one("select resuelto_ts from seguimiento_canal") == {
+        "resuelto_ts": a_las_8["ts"]
+    }
+    (caso,) = seguimiento.casos(datetime.now(UTC) + timedelta(days=2), reader=reader)
+    assert (caso.tipo, caso.canal.ts) == ("hilo", nueva)
+
+
+@pytest.mark.parametrize("raro", [None, "", "ayer", "1.1; drop", 17, "99999999999.000001"])
+def test_without_a_usable_message_time_the_mark_is_the_click(slack, client, raro):
+    """Sin `ts`, con uno que no lo es, o con uno que aún no ha llegado: el del clic."""
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    mensaje = {**resumen(slack), "ts": raro}
+    payload = {
+        "type": "block_actions",
+        "user": AG,
+        "channel": {"id": CHANNEL},
+        "actions": [
+            {
+                "action_id": "linea_menu",
+                "block_id": f"ln|{ada}|dm:DADA",
+                "selected_option": {"value": "respondido|dm:DADA"},
+            }
+        ],
+        "message": mensaje,
+    }
+    assert enviar(client, payload).status_code == 200
+    hasta = db.fetch_one("select respondido_a_mano_hasta from dm_rastro")["respondido_a_mano_hasta"]
+    assert hasta.timestamp() == pytest.approx(time.time(), abs=60)
+
+
+def test_an_older_brief_never_moves_the_mark_backwards(slack, client):
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    mensaje = resumen(slack)
+    pulsar(client, mensaje, f"ln|{ada}|dm:DADA", "Already replied")
+    antes = db.fetch_one("select respondido_a_mano_hasta from dm_rastro")
+    pulsar(client, publicado_hace(mensaje, 20), f"ln|{ada}|dm:DADA", "Already replied", user=EVA)
+    assert db.fetch_one("select respondido_a_mano_hasta from dm_rastro") == antes
+
+
+# -- "Contacted" en la línea de una conversación -----------------------------------
+
+
+def test_contacted_on_a_dm_line_also_marks_the_conversation_as_replied(slack, client):
+    """El pie promete que la línea se va. Las fuentes del seguimiento no miran si la
+    persona está contactada: sin la marca, mañana volvería."""
+    ada = persona(nota=3)
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    mensaje = resumen(slack)
+
+    assert pulsar(client, mensaje, f"ln|{ada}|dm:DADA", "Contacted").status_code == 200
+
+    assert persona_en_base(ada)["state"] == "contactado"
+    rastro = db.fetch_one("select * from dm_rastro")
+    assert rastro["respondido_a_mano_por"] == "UAG"
+    assert rastro["respondido_a_mano_hasta"].timestamp() == pytest.approx(
+        float(mensaje["ts"]), abs=0.001
+    )
+    assert pulsaciones() == [
+        {
+            "prospect_id": ada,
+            "payload": {
+                "accion": "contactado",
+                "usuario": "anthony",
+                "usuario_id": "UAG",
+                "origen": "resumen",
+                "conversacion": "dm:DADA",
+            },
+        }
+    ]
+    texto = bloque(slack.repintados[0], f"ln|{ada}|dm:DADA")["text"]["text"]
+    assert texto.endswith("\n↳ _✅ Marked as contacted · by <@UAG>_")
+    assert pendientes(1) == "" and pendientes(5) == ""
+    assert seguimiento._casos_para_avisar(datetime.now(UTC) + timedelta(days=1)) == []
+    # Y si ella vuelve a escribir, vuelve a esperar respuesta, contactada o no.
+    dms._guardar("DADA", "T0OWNER", "UADA", ts(-0.01), "otro", False)
+    assert "Ada replied" in pendientes(2)
+
+
+def test_contacted_on_a_no_answer_yet_line_takes_it_off_the_list_too(slack, client):
+    bob = persona("UBOB", "Bob Lee", estado="nuevo")
+    dm("DBOB", bob, "UBOB", de="dueno", horas=24 * 4)
+    pulsar(client, resumen(slack), f"ln|{bob}|dm:DBOB", "Contacted")
+    assert persona_en_base(bob)["state"] == "contactado"
+    assert pendientes(1) == ""
+
+
+def test_contacted_on_a_thread_line_also_marks_the_thread_as_replied(reader, slack, client):
+    sunny = persona("USUNNY", "Sunny Patel", nota=3)
+    raiz = hilo(reader)
+    responde(reader, raiz, 30)
+    mensaje = resumen(slack, reader)
+
+    pulsar(client, mensaje, f"ln|{sunny}|hilo:{CANAL}:{raiz}", "Contacted")
+
+    assert persona_en_base(sunny)["state"] == "contactado"
+    apunte = db.fetch_one("select * from seguimiento_canal")
+    assert (apunte["clave_ts"], apunte["resuelto_ts"]) == (raiz, mensaje["ts"])
+    assert apunte["resuelto_a_mano_por"] == "UAG"
+    assert pulsaciones()[0]["payload"]["conversacion"] == f"hilo:{CANAL}:{raiz}"
+    assert pendientes(1, reader) == ""
+
+
+def test_contacted_on_a_card_line_marks_no_conversation(slack, client):
+    """La línea de la tarjeta no es de ninguna conversación: su DM, si lo hay, tiene su
+    propia línea y su propio menú."""
+    ada = con_tarjeta()
+    dm("DADA", ada, "UADA", de="otro", horas=30)
+    pulsar(client, resumen(slack), f"ln|{ada}|-", "Contacted")
+    assert db.fetch_one("select respondido_a_mano_hasta from dm_rastro") == {
+        "respondido_a_mano_hasta": None
+    }
+    assert "conversacion" not in pulsaciones()[0]["payload"]
+    assert "Ada replied" in pendientes(1)
 
 
 def test_the_automatic_check_never_moves_a_manual_mark_backwards(reader, slack, client):
@@ -718,15 +949,21 @@ def test_two_people_clicking_different_lines_do_not_undo_each_other(slack, clien
     assert [b["block_id"] for b in con_menu(final)] == [f"ln|{cleo}|-"]
 
 
-def test_a_later_different_action_on_the_same_line_is_what_the_note_says(slack, client):
+def test_a_later_different_action_on_the_same_line_keeps_the_first_note(slack, client):
+    """El segundo clic se aplica y queda en el ledger, pero la nota es la de quien cerró
+    la línea primero."""
     ada = con_tarjeta()
     mensaje = resumen(slack)
     pulsar(client, mensaje, f"ln|{ada}|-", "Contacted", user=AG)
     pulsar(client, mensaje, f"ln|{ada}|-", "Discard", user=EVA)
     assert persona_en_base(ada)["state"] == "descartado"
+    assert [p["payload"]["accion"] for p in pulsaciones()] == ["contactado", "descartar"]
     texto = bloque(slack.repintados[-1], f"ln|{ada}|-")["text"]["text"]
     assert texto.count("↳") == 1
-    assert texto.endswith("↳ _🚫 Discarded: won't show up again · by <@UEVA>_")
+    assert texto.endswith("↳ _✅ Marked as contacted · by <@UAG>_")
+    assert db.fetch_all("select accion, usuario_id from resumen_lineas_cerradas") == [
+        {"accion": "contactado", "usuario_id": "UAG"}
+    ]
 
 
 def test_the_line_is_found_in_whatever_message_and_position_it_is(slack, client):
@@ -773,9 +1010,9 @@ def nada_cambio(slack, pid=None):
     assert db.fetch_one("select count(*) as n from resumen_lineas_cerradas")["n"] == 0
     assert db.fetch_one("select count(*) as n from seguimiento_canal")["n"] == 0
     assert (
-        db.fetch_one("select count(*) as n from dm_rastro where respondido_a_mano_at is not null")[
-            "n"
-        ]
+        db.fetch_one(
+            "select count(*) as n from dm_rastro where respondido_a_mano_hasta is not null"
+        )["n"]
         == 0
     )
     if pid:
@@ -1023,6 +1260,35 @@ def test_follow_ups_with_more_cases_than_blocks_still_goes_out(slack):
     assert all(len(b["text"]["text"]) <= 3000 for b in bloques if b["type"] == "section")
     crudo = json.dumps(bloques)
     assert all(f"Persona {i:02d}" in crudo for i in range(60))
+
+
+# ---------------------------------------------------------------------------------
+# Lo que se guarda de cada línea cerrada no se guarda para siempre
+# ---------------------------------------------------------------------------------
+
+
+def test_closed_lines_older_than_thirty_days_are_cleaned_up(slack, client):
+    ada = con_tarjeta()
+    pulsar(client, resumen(slack), f"ln|{ada}|-", "Contacted")
+    db.execute(
+        "insert into resumen_lineas_cerradas (channel_id, message_ts, block_id, accion, created_at) "
+        "values ('CHANDOFF', '1.1', 'ln|-|sc', 'descartar', now() - interval '31 days'), "
+        "       ('CHANDOFF', '1.2', 'ln|-|sc', 'descartar', now() - interval '29 days')"
+    )
+    assert acciones_linea.RETENCION_DIAS == 30
+    assert acciones_linea.limpiar() == 1
+    quedan = db.fetch_all("select message_ts from resumen_lineas_cerradas order by created_at")
+    assert quedan[0]["message_ts"] == "1.2" and len(quedan) == 2
+
+
+def test_the_cleanup_runs_with_the_periodic_follow_up_pass(reader, slack):
+    """Junto a la limpieza de `seguimiento_canal`, en la pasada de avisos del worker."""
+    db.execute(
+        "insert into resumen_lineas_cerradas (channel_id, message_ts, block_id, accion, created_at) "
+        "values ('CHANDOFF', '1.1', 'ln|-|sc', 'descartar', now() - interval '31 days')"
+    )
+    seguimiento.publicar_avisos(reader=reader)
+    assert db.fetch_one("select count(*) as n from resumen_lineas_cerradas")["n"] == 0
 
 
 # ---------------------------------------------------------------------------------

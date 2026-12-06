@@ -253,11 +253,15 @@ def _repaint(channel: str, message: dict | None, note_text: str) -> None:
 # sus menús.
 # ---------------------------------------------------------------------------------
 
+# No es una acción del menú sino lo que se apunta cuando un "Contacted" llega tarde:
+# la persona ya estaba descartada y el clic no cambia nada (ver `_handle_linea`).
+YA_DESCARTADO = "ya_descartado"
 NOTAS_LINEA = {
     acciones_linea.CONTACTADO: "✅ Marked as contacted",
     acciones_linea.RESPONDIDO: "💬 Marked as already replied: quiet until they write again",
     acciones_linea.NO_CALIFICA: "🚫 Not qualified: won't show up again",
     acciones_linea.DESCARTAR: "🚫 Discarded: won't show up again",
+    YA_DESCARTADO: "🚫 Already discarded: nothing changed",
 }
 # El `text` de `chat.update` es solo el texto de reserva de un mensaje que ya existe (un
 # repintado no notifica a nadie). Fijo: el del mensaje original viene en la petición.
@@ -275,21 +279,41 @@ def _valor_de_linea(action: dict) -> object:
     return action.get("value")
 
 
-def _marcar_respondido(linea: acciones_linea.Linea, por: str | None) -> bool:
+_TS_RE = re.compile(r"^\d{1,12}\.\d{1,9}$")
+
+
+def _corte(message: object) -> str:
+    """Hasta dónde llega un "ya contesté", con la forma de un `ts` de Slack: el momento
+    en que se publicó el mensaje donde está la línea, que es lo que él tenía delante al
+    pulsar. Lo que le escribieran DESPUÉS de publicarse el resumen no lo vio en esa
+    línea -- o ni siquiera ha llegado aún a la base --, así que el clic no lo cubre y
+    sigue contando. El `ts` viene en la petición firmada; si falta, no tiene forma de
+    `ts` o dice un momento que aún no ha llegado, vale el instante del clic."""
+    ahora = time.time()
+    ts = message.get("ts") if isinstance(message, dict) else None
+    if isinstance(ts, str) and _TS_RE.match(ts) and float(ts) <= ahora:
+        return ts
+    return f"{ahora:.6f}"
+
+
+def _marcar_respondido(linea: acciones_linea.Linea, por: str | None, corte: str) -> bool:
     """ "Already replied": la conversación deja de estar pendiente hasta que la otra
     persona vuelva a escribir. False si esa conversación no existe para nosotros, y
     entonces no se hace nada: el valor de un clic nunca crea una fila de la nada.
 
-    Se guarda quién lo dijo y cuándo, no un mensaje fingido. Pulsarlo dos veces solo
-    mueve la marca al segundo clic, que dice lo mismo."""
+    Se guarda quién lo dijo y cuándo, no un mensaje fingido, y aparte hasta dónde cubre
+    (`corte`, ver `_corte`). Esa marca nunca retrocede: pulsarlo dos veces, o en un
+    resumen más viejo que otro ya marcado, deja lo mismo."""
     tipo, _, resto = (linea.conversacion or "").partition(":")
     if tipo == "dm":
         # Si la línea era de una ficha, el DM tiene que ser el suyo.
         return bool(
             db.execute(
-                "update dm_rastro set respondido_a_mano_at = now(), respondido_a_mano_por = %s "
+                "update dm_rastro set respondido_a_mano_at = now(), respondido_a_mano_por = %s, "
+                "respondido_a_mano_hasta = "
+                "greatest(respondido_a_mano_hasta, to_timestamp(%s::numeric)) "
                 "where dm_id = %s and (%s::uuid is null or prospect_id = %s::uuid)",
-                (por, resto, linea.prospect_id, linea.prospect_id),
+                (por, corte, resto, linea.prospect_id, linea.prospect_id),
             )
         )
     channel_id, _, clave_ts = resto.partition(":")
@@ -301,18 +325,30 @@ def _marcar_respondido(linea: acciones_linea.Linea, por: str | None) -> bool:
     )
     if visto is None:
         return False
-    seguimiento_canal.resolver_a_mano(tipo, channel_id, clave_ts, f"{time.time():.6f}", por)
+    seguimiento_canal.resolver_a_mano(tipo, channel_id, clave_ts, corte, por)
     return True
 
 
 def _aplicar_linea(
-    accion: str, linea: acciones_linea.Linea, person: dict | None, por: str | None
-) -> bool:
-    """El efecto en la base de una acción del menú. False = no se hizo nada."""
+    accion: str, linea: acciones_linea.Linea, person: dict | None, por: str | None, corte: str
+) -> str | None:
+    """El efecto en la base de una acción del menú. Devuelve la conversación que quedó
+    marcada como contestada (o "" si ninguna), y None si no se hizo nada."""
     if accion == acciones_linea.RESPONDIDO:
-        return _marcar_respondido(linea, por)
+        return linea.conversacion if _marcar_respondido(linea, por, corte) else None
     if person is None:
-        return False
+        return None
+    if accion == acciones_linea.CONTACTADO:
+        # Lo que hace el botón de una tarjeta. Y si la línea es de una conversación,
+        # además se da por contestada: las fuentes del seguimiento no miran si la
+        # persona está contactada, solo si la conversación sigue esperando, y sin esto
+        # la línea volvería mañana después de decir "ya está".
+        _apply_action(accion, person)
+        if acciones_linea.es_respondible(linea.conversacion) and _marcar_respondido(
+            linea, por, corte
+        ):
+            return linea.conversacion
+        return ""
     if accion == acciones_linea.NO_CALIFICA:
         # Un descarte con motivo (0052): para todo lo que mira el estado es un descartado
         # más, y aparte queda dicho por qué, para poder contarlo.
@@ -321,17 +357,17 @@ def _aplicar_linea(
             "updated_at = now() where id = %s",
             (person["id"],),
         )
-        return True
-    # "Contacted" y "Discard": exactamente lo que hacen los botones de una tarjeta.
+        return ""
+    # "Discard": exactamente lo que hace el botón de una tarjeta.
     _apply_action(accion, person)
-    return True
+    return ""
 
 
 def _cerrar_linea(channel: str, ts: str, block_id: str, accion: str, user: dict) -> None:
     """Apunta que esa línea de ese mensaje ya está atendida. La primera vez gana: un
-    segundo clic con la misma acción no cambia a quién se le atribuye. Solo si la acción
-    es otra (alguien la marcó contactada y otro, con el mensaje sin refrescar, la
-    descartó) la nota pasa a decir lo último que se hizo, que es lo que vale en la base."""
+    clic posterior, con la misma acción o con otra (alguien con el mensaje sin
+    refrescar), no cambia la nota ni a quién se le atribuye. Lo que hizo ese segundo
+    clic queda en el ledger, como todos."""
     user_id = user.get("id") if isinstance(user.get("id"), str) else None
     usuario = user.get("username") if isinstance(user.get("username"), str) else None
     db.execute(
@@ -339,12 +375,7 @@ def _cerrar_linea(channel: str, ts: str, block_id: str, accion: str, user: dict)
         insert into resumen_lineas_cerradas
                (channel_id, message_ts, block_id, accion, usuario_id, usuario)
         values (%s, %s, %s, %s, %s, %s)
-        on conflict (channel_id, message_ts, block_id) do update
-            set accion = excluded.accion,
-                usuario_id = excluded.usuario_id,
-                usuario = excluded.usuario,
-                created_at = now()
-          where resumen_lineas_cerradas.accion <> excluded.accion
+        on conflict (channel_id, message_ts, block_id) do nothing
         """,
         (channel, ts, block_id, accion, user_id, usuario),
     )
@@ -409,7 +440,11 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     nuestros y decir lo mismo (la acción sobre una persona, sobre la ficha de esa línea;
     "Already replied", sobre la conversación de esa línea), y la ficha y la conversación
     tienen que existir. Cualquier otra cosa es un 200 sin efectos, como un `action_id`
-    desconocido."""
+    desconocido.
+
+    Un menú viejo no resucita a nadie: "Contacted" sobre alguien que ya está descartado
+    (desde el panel, desde su tarjeta, desde otro resumen) no cambia nada, y la línea se
+    repinta diciéndolo."""
     leido = acciones_linea.leer_valor(_valor_de_linea(action))
     linea = acciones_linea.leer_block_id(action.get("block_id"))
     if leido is None or linea is None:
@@ -429,7 +464,22 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     if not isinstance(user, dict):
         user = {}
     user_id = user.get("id") if isinstance(user.get("id"), str) else None
-    if not _aplicar_linea(accion, linea, person, user_id):
+    message = payload.get("message")
+    repintable = isinstance(message, dict) and isinstance(message.get("ts"), str)
+
+    if (
+        accion == acciones_linea.CONTACTADO
+        and person is not None
+        and person["state"] == "descartado"
+    ):
+        logger.info("acciones: contactado ignorado, %s ya está descartado", linea.prospect_id)
+        if repintable:
+            _cerrar_linea(channel, message["ts"], action["block_id"], YA_DESCARTADO, user)
+            _repintar_lineas(channel, message)
+        return
+
+    marcada = _aplicar_linea(accion, linea, person, user_id, _corte(message))
+    if marcada is None:
         return
 
     registro = {
@@ -438,13 +488,12 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
         "usuario_id": user.get("id"),
         "origen": "resumen",
     }
-    if accion == acciones_linea.RESPONDIDO:
-        registro["conversacion"] = linea.conversacion
+    if marcada:
+        registro["conversacion"] = marcada
     ledger.record_action("boton_pulsado", registro, prospect_id=linea.prospect_id)
     logger.info("acciones: %s desde el resumen sobre %s", accion, action.get("block_id"))
 
-    message = payload.get("message")
-    if not isinstance(message, dict) or not isinstance(message.get("ts"), str):
+    if not repintable:
         # Sin el mensaje no hay nada que repintar; lo hecho, hecho está.
         return
     cerradas = [action["block_id"]]
