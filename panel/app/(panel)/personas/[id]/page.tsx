@@ -3,8 +3,8 @@ import { notFound } from "next/navigation";
 import { acceso } from "@/lib/acceso";
 import {
   ESTADOS_EDITABLES, accionLabel, alertaLabel, bandLabel, canalLabel, empresaVisible,
-  enlaceDm, estadoLabel, fecha, fechaDesdeTs, hace, jobStatusLabel, reasonLabel, tipoSenalLabel,
-  ultimoDeLabel, usd,
+  enlaceDm, estadoLabel, fecha, fechaDesdeTs, hace, jobStatusLabel, motivoDescarteLabel,
+  reasonLabel, tipoSenalLabel, ultimoDeLabel, usd,
 } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { cambiarEstado, volverAInvestigar } from "../../acciones";
@@ -300,6 +300,9 @@ export default async function Persona(props: PageProps<"/personas/[id]">) {
               </select>
               <button type="submit">Save</button>
             </form>
+            {p.state === "descartado" && motivoDescarteLabel(p.descarte_motivo) && (
+              <p className="muted">Reason: {motivoDescarteLabel(p.descarte_motivo)} (marked in Slack)</p>
+            )}
             <p />
             <form action={volverAInvestigar}>
               <input type="hidden" name="id" value={p.id} />

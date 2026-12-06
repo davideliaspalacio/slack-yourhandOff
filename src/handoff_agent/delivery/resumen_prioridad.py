@@ -23,6 +23,18 @@ Qué entra, y por qué eso es "pendiente de verdad"
   si ya escribió en ese hilo o reaccionó a la presentación, no sale.
 - **La credencial del lector caducada**, mientras siga caducada.
 
+Cada línea lleva su menú (0052)
+-------------------------------
+
+Cada persona va en su propio bloque con un menú a la derecha (`acciones_linea.py`):
+"Contacted", "Already replied" (solo si la línea es una conversación que espera respuesta
+suya), "Not qualified" y "Discard". El clic lo atiende `web/app.py`, que repinta solo esa
+línea. Lo que cada acción quita de aquí mañana: "Contacted", "Not qualified" y "Discard"
+cambian el estado de la persona, que es lo que miran todas las fuentes de arriba; "Already
+replied" marca la conversación (`seguimiento.py` deja de traerla) hasta que la otra
+persona vuelva a escribir. Sin menú se quedan la credencial, las presentaciones y lo que
+no quepa en los 50 bloques de Slack.
+
 Qué no entra: los miembros nuevos (no hay forma de saber si ya les dio la bienvenida, y
 ante la duda no se recuerda; el correo diario ya los lista) y el "What's new".
 
@@ -65,6 +77,7 @@ from zoneinfo import ZoneInfo
 from .. import db, db_config, guards, ledger
 from ..config import load_settings
 from . import (
+    acciones_linea,
     alerta_card,
     aviso_lector,
     bands,
@@ -91,7 +104,7 @@ ACCION_FALLIDO = "resumen_prioridad_fallido"
 ACCION_PARADA = "resumen_prioridad_parada"
 
 CABECERA = "🧭 *DAILY BRIEF · what to handle first*"
-PIE = "People drop off this list once they are marked Contacted or Discard."
+PIE = acciones_linea.PIE
 
 # Valores por omisión, los mismos que la migración 0039 deja en config.
 HORA = 8
@@ -138,6 +151,8 @@ class Item:
     pintar: Callable[[], str] = field(compare=False)
     # Solo los casos del seguimiento: hay que marcarlos como avisados al publicar.
     caso: seguimiento.Caso | None = field(default=None, compare=False)
+    # Lo que se puede hacer con esta línea desde Slack (0052). None = solo texto.
+    menu: acciones_linea.Menu | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -298,6 +313,8 @@ def _personas(ahora: datetime) -> list[Item]:
             # Lo más reciente primero: es lo que todavía está caliente.
             desempate=-fila["cuando"].timestamp(),
             pintar=lambda fila=fila: _linea_persona(fila, ahora),
+            # Nadie la ha marcado todavía: caben las tres acciones sobre la persona.
+            menu=acciones_linea.menu(fila["prospect_id"]),
         )
         for fila in por_persona.values()
     ]
@@ -321,6 +338,7 @@ def _seguimientos(ahora: datetime, reader) -> list[Item]:
             desempate=float(posicion),
             pintar=lambda caso=caso: seguimiento.linea(caso),
             caso=caso,
+            menu=seguimiento.menu_de(caso),
         )
         for posicion, caso in enumerate(seguimiento.casos(ahora, reader=reader))
     ]
@@ -515,17 +533,25 @@ def _secciones(titulo: str, lineas: list[str]) -> list[dict]:
 
 def bloques(grupos: list[Grupo]) -> list[dict]:
     """Los bloques de Slack: la cabecera, un nivel detrás de otro y un pie que dice cómo
-    se vacía la lista."""
-    salida = [{"type": "section", "text": {"type": "mrkdwn", "text": CABECERA}}]
+    se vacía la lista. Cada línea con menú va en su propio bloque (0052); el reparto, y
+    que nunca se pase de los topes de Slack, es cosa de `acciones_linea.repartir`."""
+    por_nivel: list[acciones_linea.Grupo] = []
     for grupo in grupos:
         titulo = (
             f"{prioridad.marca(grupo.nivel)} — {prioridad.EXPLICACION[grupo.nivel]} ({grupo.total})"
         )
-        lineas = list(grupo.lineas)
+        # `items` va en paralelo con `lineas`; un grupo montado sin ellos sale sin menús.
+        menus = [item.menu for item in grupo.items] + [None] * len(grupo.lineas)
+        lineas: list[tuple[str, acciones_linea.Menu | None]] = list(
+            zip(grupo.lineas, menus, strict=False)
+        )
         resto = grupo.total - len(lineas)
         if resto > 0:
-            lineas.append(f"_+{resto} more not shown_")
-        salida += _secciones(titulo, lineas)
+            lineas.append((f"_+{resto} more not shown_", None))
+        por_nivel.append((titulo, lineas))
+    salida = [{"type": "section", "text": {"type": "mrkdwn", "text": CABECERA}}]
+    # La cabecera y el pie son los dos bloques que no entran en el reparto.
+    salida += acciones_linea.repartir(por_nivel, fijos=2)
     pie = PIE
     panel = _enlace_panel("/", "Open the panel")
     if panel:

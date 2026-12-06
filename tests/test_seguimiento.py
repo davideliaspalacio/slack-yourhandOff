@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from handoff_agent import db, guards
-from handoff_agent.delivery import card, prioridad, seguimiento, sugerencia
+from handoff_agent.delivery import acciones_linea, card, prioridad, seguimiento, sugerencia
 from handoff_agent.delivery.sugerencia import Sugerencia
 
 SECRETO = "mándame el contrato firmado"
@@ -174,26 +174,27 @@ def test_the_rendered_summary_groups_the_three_cases(conn, slack):
         "update prospects set updated_at = now() - interval '9 days' where full_name = 'Cleo Diaz'"
     )
     assert seguimiento.publicar_resumen() == 3
-    texto = slack[0]["blocks"][0]["text"]["text"]
+    # Desde 0052 cada caso va en su propio bloque, con su menú a la derecha.
+    assert slack[0]["blocks"][-1] == {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": acciones_linea.PIE}],
+    }
     # El nivel del resumen es el de su caso más urgente (0039): alguien espera
     # respuesta suya y no es un lead caliente, así que "today".
-    assert texto.splitlines() == [
+    assert [b["text"]["text"] for b in slack[0]["blocks"][:-1]] == [
         "🟡 *TODAY* · ⏰ *FOLLOW-UPS*",
-        "",
         "*They replied, you haven't*",
         (
             "• *Sunny Patel* — Acme · Sunny replied 1 day ago · "
             "<https://app.slack.com/client/T0OWNER/DAAA|Open in Slack> · "
             "<slack://channel?team=T0OWNER&id=DAAA|Open in app>"
         ),
-        "",
         "*No answer yet*",
         (
             "• *Bob Lee* — Beta · you wrote 4 days ago, no answer yet · "
             "<https://app.slack.com/client/T0OWNER/DBBB|Open in Slack> · "
             "<slack://channel?team=T0OWNER&id=DBBB|Open in app>"
         ),
-        "",
         "*Marked contacted, no conversation*",
         "• *Cleo Diaz* — Gamma · marked contacted 9 days ago, no conversation in Slack",
     ]
@@ -203,7 +204,7 @@ def test_a_name_from_slack_cannot_break_the_block(conn, slack):
     pid = persona("UX", "<!channel> *Ada* & co", "Acme <https://evil|click>")
     traza(de="otro", horas=30, prospect_id=pid)
     seguimiento.publicar_resumen()
-    texto = slack[0]["blocks"][0]["text"]["text"]
+    texto = slack[0]["blocks"][2]["text"]["text"]
     assert "<!channel>" not in texto
     assert "&lt;!channel&gt;" in texto
     # El único enlace del resumen es el de la conversación.

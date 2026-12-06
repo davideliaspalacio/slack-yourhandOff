@@ -26,6 +26,8 @@ OWNER = "UOWNER"
 CANAL = "CGEN"
 INTROS = "C0INTROS"
 NY = ZoneInfo("America/New_York")
+# Cómo empieza el título de cada nivel.
+NIVELES = ("🔴 *ACT NOW*", "🟡 *TODAY*", "⚪ *FYI*")
 CLAVES = (
     "prioridad_activa",
     "resumen_prioridad_activo",
@@ -171,10 +173,19 @@ def acciones(nombre):
 
 
 def textos(publicado):
-    return [
-        b["text"]["text"] if b["type"] == "section" else b["elements"][0]["text"]
-        for b in publicado["blocks"]
-    ]
+    """El texto del resumen, un elemento por nivel: la cabecera, cada nivel con sus
+    líneas debajo, y el pie. Desde 0052 cada línea con menú va en su propio bloque; aquí
+    se vuelven a juntar con su nivel, que es como se lee. La forma de los bloques tiene
+    sus propios tests más abajo."""
+    salida: list[str] = []
+    for i, bloque in enumerate(publicado["blocks"]):
+        if bloque["type"] != "section":
+            salida.append(bloque["elements"][0]["text"])
+        elif i > 1 and not bloque["text"]["text"].startswith(NIVELES):
+            salida[-1] += "\n" + bloque["text"]["text"]
+        else:
+            salida.append(bloque["text"]["text"])
+    return salida
 
 
 # ---------------------------------------------------------------------------------
@@ -225,7 +236,8 @@ def test_one_message_grouped_by_level_most_urgent_first(listo, slack, monkeypatc
             "<slack://channel?team=T0OWNER&id=DCLEO|Open in app>"
         ),
         (
-            "People drop off this list once they are marked Contacted or Discard. "
+            "Use the ⋯ menu on a line to mark it Contacted, Already replied, Not qualified "
+            "or Discard — it then drops off this list. "
             "<https://panel.example.com/|Open the panel> to see everything."
         ),
     ]

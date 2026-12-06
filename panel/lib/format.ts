@@ -21,6 +21,15 @@ const ESTADO_LABELS: Record<string, string> = {
 };
 export const estadoLabel = (estado: string) => ESTADO_LABELS[estado] ?? estado;
 
+// Por qué se descartó a alguien (prospects.descarte_motivo, 0052). Solo hay un motivo:
+// "Not qualified", pulsado en el menú del resumen del día en Slack. Un descarte sin
+// motivo no dice nada más que "Discarded".
+const MOTIVO_DESCARTE_LABELS: Record<string, string> = {
+  no_califica: "Not qualified",
+};
+export const motivoDescarteLabel = (motivo: string | null | undefined) =>
+  motivo ? MOTIVO_DESCARTE_LABELS[motivo] ?? null : null;
+
 // research_jobs.reason (check en supabase/migrations/0004_slack_ingest.sql).
 const REASON_LABELS: Record<string, string> = {
   mensaje: "Message",

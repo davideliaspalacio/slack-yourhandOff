@@ -387,6 +387,34 @@ def resolver(pendiente: Pendiente) -> None:
     )
 
 
+def resolver_a_mano(tipo: str, channel_id: str, clave_ts: str, hasta_ts: str, por: str) -> None:
+    """ "Already replied" pulsado en el resumen (0052): él dice que ya contestó, por donde
+    fuera. Es la misma marca que deja la comprobación en vivo (`resuelto_ts`), puesta en
+    el instante del clic (`hasta_ts`, con la forma de un `ts` de Slack): todo lo anterior
+    queda contestado -- en un hilo pueden esperar varias respuestas, y son todas --, y lo
+    que le escriban después vuelve a contar. La marca nunca retrocede. Además queda dicho
+    que fue una persona, quién y cuándo."""
+    db.execute(
+        """
+        insert into seguimiento_canal
+               (channel_id, clave_ts, tipo, pendiente_ts, resuelto_ts,
+                resuelto_a_mano_at, resuelto_a_mano_por)
+        values (%(canal)s, %(clave)s, %(tipo)s, %(ts)s, %(ts)s, now(), %(por)s)
+        on conflict (channel_id, clave_ts) do update
+            set resuelto_ts = case
+                    when seguimiento_canal.resuelto_ts is null
+                      or seguimiento_canal.resuelto_ts::numeric < excluded.resuelto_ts::numeric
+                    then excluded.resuelto_ts
+                    else seguimiento_canal.resuelto_ts
+                end,
+                resuelto_a_mano_at = excluded.resuelto_a_mano_at,
+                resuelto_a_mano_por = excluded.resuelto_a_mano_por,
+                actualizado_at = now()
+        """,
+        {"canal": channel_id, "clave": clave_ts, "tipo": tipo, "ts": hasta_ts, "por": por},
+    )
+
+
 def reservar(pendiente: Pendiente, ahora: datetime, recordar_horas: int) -> bool:
     """Gasta un aviso de este pendiente ANTES de publicarlo. False si no toca (otro
     worker se adelantó, aún no pasó el intervalo o ya agotó sus avisos).

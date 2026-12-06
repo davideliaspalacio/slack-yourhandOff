@@ -20,6 +20,10 @@ base y una actualización de la tarjeta -- ambas síncronas, y por eso corren en
 `run_in_threadpool` en vez de bloquear el bucle de eventos. Nada de research
 aquí: "Research more" encola y se va.
 
+Desde 0052 por `/slack/acciones` entran también los menús de cada línea del resumen del
+día (`delivery/acciones_linea.py`): mismas comprobaciones, mismo apunte en el ledger, y
+se repinta solo la línea pulsada (ver `_handle_linea`).
+
 Nada de lo que llega en el cuerpo de la petición se confía: puede venir
 falsificado (de ahí la firma), truncado, o simplemente no ser lo que Slack
 manda. Ninguna entrada, por rara que sea, puede terminar en un 500 ni en una
@@ -33,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -48,7 +53,7 @@ from starlette.routing import Route
 
 from .. import chat_envio, db, ledger
 from ..config import Settings, load_settings
-from ..delivery import prioridad, slack_writer
+from ..delivery import acciones_linea, prioridad, seguimiento_canal, slack_writer
 from ..delivery.card import _escape_mrkdwn
 from ..ingest import queue
 from ..mcp_remoto import mcp as mcp_remoto
@@ -239,6 +244,225 @@ def _repaint(channel: str, message: dict | None, note_text: str) -> None:
         logger.warning("acciones: no se pudo repintar la tarjeta: %s", type(exc).__name__)
 
 
+# ---------------------------------------------------------------------------------
+# El menú de cada línea del resumen del día (0052).
+#
+# Las mismas reglas que los botones de una tarjeta, con una diferencia: el mensaje es
+# una lista de personas y el clic es sobre UNA. Se repinta solo su bloque -- pierde el
+# menú y gana una nota debajo -- y los demás se devuelven a Slack tal cual estaban, con
+# sus menús.
+# ---------------------------------------------------------------------------------
+
+NOTAS_LINEA = {
+    acciones_linea.CONTACTADO: "✅ Marked as contacted",
+    acciones_linea.RESPONDIDO: "💬 Marked as already replied: quiet until they write again",
+    acciones_linea.NO_CALIFICA: "🚫 Not qualified: won't show up again",
+    acciones_linea.DESCARTAR: "🚫 Discarded: won't show up again",
+}
+# El `text` de `chat.update` es solo el texto de reserva de un mensaje que ya existe (un
+# repintado no notifica a nadie). Fijo: el del mensaje original viene en la petición.
+TEXTO_REPINTADO = "Daily brief"
+# El tope de Slack para el texto de un bloque `section`.
+SECCION_CHARS = 3000
+
+
+def _valor_de_linea(action: dict) -> object:
+    """El valor elegido: el de la opción si el accesorio es el menú, el suyo si es el
+    botón de las líneas con una sola acción."""
+    elegida = action.get("selected_option")
+    if isinstance(elegida, dict):
+        return elegida.get("value")
+    return action.get("value")
+
+
+def _marcar_respondido(linea: acciones_linea.Linea, por: str | None) -> bool:
+    """ "Already replied": la conversación deja de estar pendiente hasta que la otra
+    persona vuelva a escribir. False si esa conversación no existe para nosotros, y
+    entonces no se hace nada: el valor de un clic nunca crea una fila de la nada.
+
+    Se guarda quién lo dijo y cuándo, no un mensaje fingido. Pulsarlo dos veces solo
+    mueve la marca al segundo clic, que dice lo mismo."""
+    tipo, _, resto = (linea.conversacion or "").partition(":")
+    if tipo == "dm":
+        # Si la línea era de una ficha, el DM tiene que ser el suyo.
+        return bool(
+            db.execute(
+                "update dm_rastro set respondido_a_mano_at = now(), respondido_a_mano_por = %s "
+                "where dm_id = %s and (%s::uuid is null or prospect_id = %s::uuid)",
+                (por, resto, linea.prospect_id, linea.prospect_id),
+            )
+        )
+    channel_id, _, clave_ts = resto.partition(":")
+    # Un hilo o una mención de los que el watcher ha visto: su principal, o algo dentro.
+    visto = db.fetch_one(
+        "select 1 as hay from slack_messages "
+        "where channel_id = %s and (ts = %s or thread_ts = %s) limit 1",
+        (channel_id, clave_ts, clave_ts),
+    )
+    if visto is None:
+        return False
+    seguimiento_canal.resolver_a_mano(tipo, channel_id, clave_ts, f"{time.time():.6f}", por)
+    return True
+
+
+def _aplicar_linea(
+    accion: str, linea: acciones_linea.Linea, person: dict | None, por: str | None
+) -> bool:
+    """El efecto en la base de una acción del menú. False = no se hizo nada."""
+    if accion == acciones_linea.RESPONDIDO:
+        return _marcar_respondido(linea, por)
+    if person is None:
+        return False
+    if accion == acciones_linea.NO_CALIFICA:
+        # Un descarte con motivo (0052): para todo lo que mira el estado es un descartado
+        # más, y aparte queda dicho por qué, para poder contarlo.
+        db.execute(
+            "update prospects set state = 'descartado', descarte_motivo = 'no_califica', "
+            "updated_at = now() where id = %s",
+            (person["id"],),
+        )
+        return True
+    # "Contacted" y "Discard": exactamente lo que hacen los botones de una tarjeta.
+    _apply_action(accion, person)
+    return True
+
+
+def _cerrar_linea(channel: str, ts: str, block_id: str, accion: str, user: dict) -> None:
+    """Apunta que esa línea de ese mensaje ya está atendida. La primera vez gana: un
+    segundo clic con la misma acción no cambia a quién se le atribuye. Solo si la acción
+    es otra (alguien la marcó contactada y otro, con el mensaje sin refrescar, la
+    descartó) la nota pasa a decir lo último que se hizo, que es lo que vale en la base."""
+    user_id = user.get("id") if isinstance(user.get("id"), str) else None
+    usuario = user.get("username") if isinstance(user.get("username"), str) else None
+    db.execute(
+        """
+        insert into resumen_lineas_cerradas
+               (channel_id, message_ts, block_id, accion, usuario_id, usuario)
+        values (%s, %s, %s, %s, %s, %s)
+        on conflict (channel_id, message_ts, block_id) do update
+            set accion = excluded.accion,
+                usuario_id = excluded.usuario_id,
+                usuario = excluded.usuario,
+                created_at = now()
+          where resumen_lineas_cerradas.accion <> excluded.accion
+        """,
+        (channel, ts, block_id, accion, user_id, usuario),
+    )
+
+
+def _linea_cerrada(bloque: dict, cierre: dict) -> dict:
+    """El bloque de una línea ya atendida: sin menú, con la nota debajo. El texto de la
+    línea es el que ya estaba publicado; la nota se escribe aquí, con la acción y el
+    usuario que hay apuntados en la base, nunca con algo que venga en la petición."""
+    texto = bloque.get("text") if isinstance(bloque.get("text"), dict) else {}
+    # Una línea es una sola línea: lo que haya detrás es una nota anterior.
+    original = str(texto.get("text") or "").split("\n", 1)[0]
+    quien = _mention({"id": cierre["usuario_id"], "username": cierre["usuario"]})
+    nota = f"↳ _{NOTAS_LINEA[cierre['accion']]} · by {quien}_"
+    return {
+        "type": "section",
+        "block_id": bloque["block_id"],
+        "text": {
+            "type": "mrkdwn",
+            "text": original[: SECCION_CHARS - len(nota) - 1] + "\n" + nota,
+        },
+    }
+
+
+def _repintar_lineas(channel: str, message: dict) -> None:
+    """Repinta el mensaje con TODAS sus líneas atendidas hasta ahora, y nada más: los
+    bloques que no son una línea cerrada vuelven a Slack como estaban.
+
+    Bajo un candado por mensaje: dos clics casi a la vez en líneas distintas llegan cada
+    uno con su foto del mensaje, y sin esto el último en escribir le devolvería el menú a
+    la línea del otro. Con él, quien repinta segundo ya ve las dos cerradas."""
+    ts = message.get("ts")
+    bloques = message.get("blocks")
+    if not isinstance(ts, str) or not isinstance(bloques, list):
+        return
+    try:
+        with db.transaction() as cur:
+            cur.execute(
+                "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{channel}:{ts}",)
+            )
+            cur.execute(
+                "select block_id, accion, usuario_id, usuario from resumen_lineas_cerradas "
+                "where channel_id = %s and message_ts = %s",
+                (channel, ts),
+            )
+            cierres = {fila["block_id"]: fila for fila in cur.fetchall()}
+            nuevos = [
+                _linea_cerrada(b, cierres[b["block_id"]])
+                if isinstance(b, dict) and b.get("block_id") in cierres
+                else b
+                for b in bloques
+            ]
+            slack_writer.update_card(channel, ts, nuevos, TEXTO_REPINTADO)
+    except Exception as exc:  # noqa: BLE001 - el estado ya cambió, no se pierde por el repintado
+        logger.warning("acciones: no se pudo repintar la línea: %s", type(exc).__name__)
+
+
+def _handle_linea(payload: dict, action: dict, channel: str) -> None:
+    """Un clic en el menú de una línea del resumen.
+
+    Antes de tocar nada: el valor y el `block_id` tienen que tener la forma de los
+    nuestros y decir lo mismo (la acción sobre una persona, sobre la ficha de esa línea;
+    "Already replied", sobre la conversación de esa línea), y la ficha y la conversación
+    tienen que existir. Cualquier otra cosa es un 200 sin efectos, como un `action_id`
+    desconocido."""
+    leido = acciones_linea.leer_valor(_valor_de_linea(action))
+    linea = acciones_linea.leer_block_id(action.get("block_id"))
+    if leido is None or linea is None:
+        return
+    accion, objetivo = leido
+    esperado = linea.conversacion if accion == acciones_linea.RESPONDIDO else linea.prospect_id
+    if objetivo != esperado:
+        return
+
+    person = None
+    if linea.prospect_id:
+        person = db.fetch_one("select * from prospects where id = %s", (linea.prospect_id,))
+        if person is None:
+            return
+
+    user = payload.get("user") or {}
+    if not isinstance(user, dict):
+        user = {}
+    user_id = user.get("id") if isinstance(user.get("id"), str) else None
+    if not _aplicar_linea(accion, linea, person, user_id):
+        return
+
+    registro = {
+        "accion": accion,
+        "usuario": user.get("username") or "desconocido",
+        "usuario_id": user.get("id"),
+        "origen": "resumen",
+    }
+    if accion == acciones_linea.RESPONDIDO:
+        registro["conversacion"] = linea.conversacion
+    ledger.record_action("boton_pulsado", registro, prospect_id=linea.prospect_id)
+    logger.info("acciones: %s desde el resumen sobre %s", accion, action.get("block_id"))
+
+    message = payload.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("ts"), str):
+        # Sin el mensaje no hay nada que repintar; lo hecho, hecho está.
+        return
+    cerradas = [action["block_id"]]
+    if accion in (acciones_linea.NO_CALIFICA, acciones_linea.DESCARTAR):
+        # Descartada, sobran todas sus líneas de este mensaje: una persona puede salir
+        # dos veces (por su tarjeta y por una conversación que espera).
+        bloques = message.get("blocks")
+        for bloque in bloques if isinstance(bloques, list) else []:
+            otra = acciones_linea.leer_block_id(
+                bloque.get("block_id") if isinstance(bloque, dict) else None
+            )
+            if otra is not None and otra.prospect_id == linea.prospect_id:
+                cerradas.append(bloque["block_id"])
+    for cerrada in dict.fromkeys(cerradas):
+        _cerrar_linea(channel, message["ts"], cerrada, accion, user)
+    _repintar_lineas(channel, message)
+
+
 def _handle(payload: dict, settings: Settings) -> None:
     actions = payload.get("actions") or []
     if not actions:
@@ -251,6 +475,10 @@ def _handle(payload: dict, settings: Settings) -> None:
     channel = (payload.get("channel") or {}).get("id")
     if not _channel_allowed(channel, settings):
         logger.warning("acciones: canal no reconocido: %r", channel)
+        return
+
+    if action_id == acciones_linea.ACTION_ID:
+        _handle_linea(payload, action, channel)
         return
 
     if action_id not in NEW_STATE and action_id != "investigar_mas":

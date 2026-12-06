@@ -140,7 +140,11 @@ def dm_de_lead(dm_id="DAAA", user="ULEAD", horas=30.0):
 
 
 def lineas(publicado):
-    return publicado["blocks"][0]["text"]["text"].splitlines()
+    """Todo el texto del mensaje, línea a línea. El aviso inmediato es un solo bloque;
+    el resumen del día lleva cada caso en el suyo, con su menú (0052)."""
+    return "\n".join(
+        b["text"]["text"] for b in publicado["blocks"] if b["type"] == "section"
+    ).splitlines()
 
 
 def apunte(clave_ts):

@@ -51,6 +51,13 @@ Desde 0038 hay tres casos más, cada uno con su subtítulo, para lo que se escap
 Los tres necesitan el lector (`reader`): sin él -- el MCP, o un test que no lo pasa --
 no salen, y todo lo demás funciona exactamente como antes.
 
+Desde 0052 cada línea del resumen del día lleva su menú (`acciones_linea.py`), y "Already
+replied" hace a mano lo que la detección no puede ver -- una respuesta por teléfono, por
+correo o en persona --: la conversación deja de salir, aquí y en el aviso inmediato,
+hasta que la otra persona vuelva a escribir (`dm_rastro.respondido_a_mano_at` para un
+mensaje directo, `seguimiento_canal.resuelto_ts` para un hilo o una mención). El aviso
+inmediato sigue sin menú.
+
 Frenos, como en el resto de la entrega: `seguimiento_activo`, el kill switch,
 el tope mensual, el tope de líneas (`seguimiento_max_por_resumen`) y un único
 resumen al día (contado en `zona_horaria`, igual que el SMS y las alertas).
@@ -71,7 +78,15 @@ from zoneinfo import ZoneInfo
 
 from .. import canales, db, db_config, guards, ledger
 from ..config import load_settings
-from . import card, enlace_app, prioridad, seguimiento_canal, slack_writer, sugerencia
+from . import (
+    acciones_linea,
+    card,
+    enlace_app,
+    prioridad,
+    seguimiento_canal,
+    slack_writer,
+    sugerencia,
+)
 from .card import COMPANY_CHARS, NAME_CHARS, _escape_and_cap, _is_safe_link
 
 logger = logging.getLogger(__name__)
@@ -284,6 +299,36 @@ def linea(caso: Caso) -> str:
     return "• " + " · ".join(partes)
 
 
+# Los casos que esperan una respuesta SUYA: los únicos donde "Already replied" dice algo.
+ESPERAN_RESPUESTA = (NO_LEIDO, RESPONDER, MENCION, HILO, SIN_FICHA)
+
+
+def menu_de(caso: Caso) -> acciones_linea.Menu | None:
+    """El menú de la línea de un caso (0052), o None si no hay nada que ofrecerle.
+
+    - "Already replied" solo si el caso espera una respuesta suya: en "No answer yet" es
+      él quien espera, y en "Marked contacted, no conversation" no hay conversación.
+    - "Contacted", "Not qualified" y "Discard" solo si la persona tiene ficha. Y
+      "Contacted" no para quien sale precisamente por estar ya marcado así.
+
+    Alguien sin ficha en un hilo, una mención o un mensaje directo se queda, por tanto,
+    con "Already replied" y nada más."""
+    if caso.canal is not None:
+        conversacion = acciones_linea.conversacion_canal(
+            caso.tipo, caso.canal.channel_id, caso.canal.clave_ts
+        )
+    elif caso.dm_id:
+        conversacion = acciones_linea.conversacion_dm(caso.dm_id)
+    else:
+        conversacion = acciones_linea.SIN_CONVERSACION
+    return acciones_linea.menu(
+        caso.prospect_id,
+        conversacion,
+        contactar=caso.tipo != SIN_CONVERSACION,
+        responder=caso.tipo in ESPERAN_RESPUESTA,
+    )
+
+
 def _casos_dm(tipo: str, limite_ts: float, ahora: datetime) -> list[Caso]:
     """Los DMs esperando, de los que llevan más tiempo a los que menos.
 
@@ -313,6 +358,9 @@ def _casos_dm(tipo: str, limite_ts: float, ahora: datetime) -> list[Caso]:
            -- Contestar con un 👍 es contestar (0033): deja de estar pendiente, así que
            -- tampoco sale en la foto del día.
            and not r.respondido_con_emoji
+           -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
+           and (r.respondido_a_mano_at is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
            and p.state <> 'descartado'
            and (p.sin_tarjeta is null or not p.sin_tarjeta)
          order by r.ultimo_ts::numeric
@@ -402,6 +450,9 @@ def _casos_sin_ficha(ahora: datetime, para_aviso: bool) -> list[Caso]:
            and r.ultimo_ts::numeric < %(limite)s
            and r.ultimo_ts::numeric > %(desde)s
            and not r.respondido_con_emoji
+           -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
+           and (r.respondido_a_mano_at is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
            and (not %(para_aviso)s or r.avisado_ts is null or r.avisado_ts <> r.ultimo_ts)
          order by r.ultimo_ts::numeric
         """,
@@ -565,12 +616,36 @@ def _nivel(lista: list[Caso]) -> str | None:
     return prioridad.mas_urgente(nivel_de(caso) for caso in lista)
 
 
-def bloques(lista: list[Caso], cabecera: str = CABECERA, nivel: str | None = None) -> list[dict]:
+def bloques(
+    lista: list[Caso],
+    cabecera: str = CABECERA,
+    nivel: str | None = None,
+    con_menus: bool = False,
+) -> list[dict]:
     """Los bloques de Slack del resumen: una sección por tipo de caso.
 
     `cabecera` distingue el resumen del día del aviso inmediato (0029); el cuerpo es el
     mismo, porque las líneas dicen lo mismo en los dos casos. `nivel` es la prioridad
-    del mensaje (0039) y va delante de la cabecera; sin él, la de siempre."""
+    del mensaje (0039) y va delante de la cabecera; sin él, la de siempre.
+
+    `con_menus` (0052) es el resumen del día: cada caso en su propio bloque con su menú,
+    repartidos por `acciones_linea.repartir` igual que en el resumen por prioridad, y un
+    pie que explica el menú. Sin él -- el aviso inmediato -- todo va en un solo bloque
+    de texto, como siempre."""
+    if con_menus:
+        grupos: list[acciones_linea.Grupo] = [
+            (f"*{TITULOS[tipo]}*", [(linea(c), menu_de(c)) for c in lista if c.tipo == tipo])
+            for tipo in ORDEN
+            if any(c.tipo == tipo for c in lista)
+        ]
+        return [
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": prioridad.cabecera(cabecera, nivel)},
+            },
+            *acciones_linea.repartir(grupos, fijos=2),
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": acciones_linea.PIE}]},
+        ]
     texto = [prioridad.cabecera(cabecera, nivel)]
     for tipo in ORDEN:
         del_tipo = [c for c in lista if c.tipo == tipo]
@@ -679,6 +754,9 @@ def _casos_para_avisar(ahora: datetime, extra: list[Caso] | None = None) -> list
                and not p.sin_tarjeta
                -- Contestar con un 👍 es contestar (0033).
                and not r.respondido_con_emoji
+               -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
+               and (r.respondido_a_mano_at is null
+                    or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
              order by r.ultimo_ts::numeric
             """,
             {"de": de, "limite": limite_ts, "ahora": ahora, "recordar": recordar},
@@ -739,6 +817,9 @@ def _casos_no_leidos(ahora: datetime) -> list[Caso]:
            and not p.sin_tarjeta
            -- Contestar con un 👍 es contestar (0033).
            and not r.respondido_con_emoji
+           -- Dijo a mano que ya contestó (0052): no cuenta hasta que le vuelvan a escribir.
+           and (r.respondido_a_mano_at is null
+                or to_timestamp(r.ultimo_ts::numeric) > r.respondido_a_mano_at)
          order by r.ultimo_ts::numeric
         """,
         {"desde": ahora.timestamp() - NO_LEIDO_HORAS * 3600},
@@ -977,7 +1058,8 @@ def _publicar(now: datetime | None, reader=None) -> int:
     try:
         nivel = _nivel(lista)
         canal, ts = slack_writer.post_card(
-            bloques(lista, nivel=nivel), prioridad.resumen(resumen_texto(lista), nivel)
+            bloques(lista, nivel=nivel, con_menus=True),
+            prioridad.resumen(resumen_texto(lista), nivel),
         )
     except Exception as exc:
         logger.exception("seguimiento: no se pudo publicar el resumen")
