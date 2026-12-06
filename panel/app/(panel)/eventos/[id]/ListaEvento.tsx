@@ -9,7 +9,7 @@ import {
   vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
 import {
-  canalLabel, empresaVisible, estadoLabel, fechaDesdeTs, hace, recortar,
+  canalLabel, empresaVisible, fechaDesdeTs, hace, recortar,
 } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
@@ -460,7 +460,6 @@ function Persona({
               <dt>Company size</dt>
               <dd>{tamano ? <>{tamano} <span className="muted">(source: {fuenteTamano})</span></>
                 : <span className="muted">no reliable number found</span>}</dd>
-              {a.estado && <><dt>Status</dt><dd>{estadoLabel(a.estado)}</dd></>}
             </dl>
             {pendiente && <p className="muted">{pendiente}.</p>}
             {a.prospect_id && (
