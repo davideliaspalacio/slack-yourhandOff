@@ -21,6 +21,12 @@ distingan de un vistazo en el canal y en la notificación del móvil:
 
 Nada de esto escribe en el Founders Club: el saludo es texto para que Anthony lo copie.
 
+Los dos son avisos sobre una persona, así que llevan la fila de botones de todos
+(`card.bloque_botones`: "Contacted", "Discard", "Open in panel", "View original
+message") y, antes de publicar, a quien escribió se le asegura ficha y nombre
+(`signals/ficha.py`): sin ficha no habría id para los botones, y sin nombre el aviso
+enseñaba un código de usuario de Slack.
+
 Lo que sí comparten con las alertas de `signals/alertas.py`:
 
 - Se reserva antes de publicar, para que un segundo worker o un reintento no dupliquen.
@@ -47,9 +53,8 @@ from zoneinfo import ZoneInfo
 from .. import db, db_config, ledger
 from ..config import load_settings
 from ..delivery import card, enlace_app, linkedin, prioridad, saludo, slack_writer
-from ..ingest.profile_hints import company_from_title
 from ..slack_client import SlackUnavailable
-from . import procesar
+from . import ficha, procesar
 
 logger = logging.getLogger(__name__)
 
@@ -225,35 +230,55 @@ def _pendientes(tipo: str, limite: int) -> list[dict]:
     )
 
 
-def identidad(fila: dict, reader) -> tuple[str | None, str | None]:
+def identidad(fila: dict) -> tuple[str | None, str | None]:
     """El nombre y la empresa de quien escribió, o None lo que no se sepa.
 
-    Primero lo que ya hay en su ficha. Quien se presenta suele ser gente nueva, sin
-    ficha todavía (la crea el research, minutos después): para ellos se lee su perfil de
-    Slack, que es una lectura (`users.info`) y la misma de la que el research saca el
-    nombre. Sin eso el aviso solo podía enseñar un código de usuario, y no había nombre
-    con el que saludar ni con el que buscar en LinkedIn. Si Slack no contesta, el aviso
-    sale igual con lo que haya.
+    Sale de la fila: `_con_ficha` ya dejó en ella lo que hay en su ficha y, para la gente
+    nueva (quien se presenta suele serlo), lo que dijo su perfil de Slack. La empresa del
+    título del perfil (`empresa_perfil`) es una pista: solo se usa si la ficha no tiene
+    ninguna.
     """
     nombre = (fila.get("full_name") or "").strip() or None
-    empresa = (fila.get("company_name_override") or fila.get("company_name") or "").strip() or None
-    if nombre or not fila.get("slack_user_id"):
-        return nombre, empresa
-    try:
-        perfil = reader.user_profile(fila["slack_user_id"])
-    except Exception:  # noqa: BLE001 - el nombre es un extra del aviso
-        # Sin perfil (Slack caído, usuario borrado, un lector que no sabe leerlo): no es
-        # motivo para perder el aviso.
-        logger.warning("sin perfil de Slack para %s; el aviso sale sin él", fila["slack_user_id"])
-        return nombre, empresa
-    nombre = (perfil.real_name or "").strip() or None
-    return nombre, empresa or company_from_title(perfil.title)
+    empresa = (
+        fila.get("company_name_override")
+        or fila.get("company_name")
+        or fila.get("empresa_perfil")
+        or ""
+    ).strip() or None
+    return nombre, empresa
+
+
+def _con_ficha(fila: dict, reader) -> dict | None:
+    """La fila del evento con la ficha de quien escribió ya asegurada (`ficha.asegurar`,
+    el mismo camino que el research), o None si es un bot o una cuenta borrada, de los
+    que no se avisa.
+
+    Quien se presenta o menciona suele ser gente nueva, sin ficha todavía (el research va
+    minutos por detrás). Sin ficha el aviso no podía llevar "Contacted"/"Discard"/"Open in
+    panel", y sin nombre solo enseñaba un código de usuario. Si Slack no contesta por el
+    perfil, la ficha se crea igual y el aviso dice `card.SIN_NOMBRE`."""
+    dato = ficha.asegurar(fila["slack_user_id"], reader)
+    if dato.es_bot:
+        return None
+    fila = {**fila, "empresa_perfil": dato.empresa}
+    if dato.persona is not None:
+        fila["full_name"] = fila.get("full_name") or dato.nombre
+        if not fila.get("prospect_id"):
+            fila["prospect_id"] = dato.prospect_id
+            # El evento se apuntó antes de que hubiera ficha: se enlaza ahora, para que
+            # todo lo que lee `eventos_canal.prospect_id` la encuentre.
+            db.execute(
+                "update eventos_canal set prospect_id = %s where id = %s and prospect_id is null",
+                (dato.prospect_id, fila["id"]),
+            )
+    return fila
 
 
 def visible(fila: dict, nombre: str | None) -> str:
     """El nombre tal como puede entrar en un aviso: sale de un perfil ajeno, así que se
-    escapa y se recorta como en las tarjetas. Sin nombre, el código de usuario."""
-    return card._escape_and_cap(nombre or fila.get("slack_user_id") or "Someone", card.NAME_CHARS)
+    escapa y se recorta como en las tarjetas. Sin nombre, `card.SIN_NOMBRE`: nunca el
+    código de usuario de Slack. (`fila` se conserva por quien ya llama con ella.)"""
+    return card.nombre_visible(nombre)
 
 
 def quien(fila: dict, nombre: str | None, empresa: str | None) -> str:
@@ -300,7 +325,7 @@ def _aviso_mencion(fila: dict, reader) -> tuple[list[dict], str]:
     """La mención: corta, porque lo único que hay que hacer es ir a contestar."""
     from .. import canales
 
-    nombre, empresa = identidad(fila, reader)
+    nombre, empresa = identidad(fila)
     canal = canales.etiqueta(fila["channel_id"], fila.get("canal_nombre"))
     # Cuánto corre (0039): una mención de un lead caliente es "act now"; de cualquier
     # otro, "today". Lo decide `prioridad.py`.
@@ -320,6 +345,10 @@ def _aviso_mencion(fila: dict, reader) -> tuple[list[dict], str]:
         abrir = enlace_app.con_app(f"<{enlace}|Open in Slack>", enlace_app.de_mensaje(enlace))
         pie = f"They tagged you · {abrir} to reply"
         bloques.append({"type": "context", "elements": [{"type": "mrkdwn", "text": pie}]})
+    # La fila de siempre, la misma que en cualquier otro aviso sobre una persona.
+    botones = card.bloque_botones(fila.get("prospect_id"), enlace)
+    if botones:
+        bloques.append(botones)
     texto = RESUMENES[MENCION].format(quien=visible(fila, nombre), canal=canal)
     return bloques, prioridad.resumen(texto, nivel)
 
@@ -339,7 +368,7 @@ def _aviso_presentacion(fila: dict, reader) -> tuple[list[dict], str]:
     (LinkedIn). Cada cosa en su bloque, para que el saludo se copie solo."""
     from .. import canales
 
-    nombre, empresa = identidad(fila, reader)
+    nombre, empresa = identidad(fila)
     dossier = dossier_de(fila.get("prospect_id"))
     canal = canales.etiqueta(fila["channel_id"], fila.get("canal_nombre"))
 
@@ -372,26 +401,15 @@ def _aviso_presentacion(fila: dict, reader) -> tuple[list[dict], str]:
         bloques.append(seccion(conectar))
 
     enlace = _enlace(fila, reader)
-    if enlace:
-        # Un botón de enlace: el receptor (`web/app.py`) los ignora, solo abren la URL.
-        bloques.append(
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "action_id": "ver_original",
-                        "text": {"type": "plain_text", "text": "Open intro in Slack"},
-                        "url": enlace,
-                        "style": "primary",
-                    }
-                ],
-            }
-        )
-        # La misma presentación, para el teléfono (0041): el botón abre el navegador.
-        en_la_app = enlace_app.bloque(enlace_app.de_mensaje(enlace))
-        if en_la_app:
-            bloques.append(en_la_app)
+    # La fila de siempre, la misma que en cualquier otro aviso sobre una persona:
+    # "View original message" abre la presentación para contestar en su hilo.
+    botones = card.bloque_botones(fila.get("prospect_id"), enlace)
+    if botones:
+        bloques.append(botones)
+    # La misma presentación, para el teléfono (0041): el botón abre el navegador.
+    en_la_app = enlace_app.bloque(enlace_app.de_mensaje(enlace))
+    if en_la_app:
+        bloques.append(en_la_app)
     texto = RESUMENES[PRESENTACION].format(quien=visible(fila, nombre), canal=canal)
     return bloques, prioridad.resumen(texto, nivel)
 
@@ -411,6 +429,14 @@ def _reservar(evento_id: str, ahora: datetime) -> bool:
     )
 
 
+def _omitir(evento_id: str, motivo: str) -> None:
+    db.execute(
+        "update eventos_canal set estado = 'omitida', motivo = %s "
+        "where id = %s and estado = 'pendiente'",
+        (motivo, evento_id),
+    )
+
+
 def _liberar(evento_id: str, motivo: str) -> None:
     db.execute(
         "update eventos_canal set estado = 'pendiente', publicado_at = null, motivo = %s "
@@ -425,7 +451,13 @@ def _publicar_tipo(tipo: str, reader, ahora: datetime) -> int:
     if cupo <= 0:
         return 0
     publicados = 0
-    for fila in _pendientes(tipo, cupo):
+    for pendiente in _pendientes(tipo, cupo):
+        # Antes de reservar: quien escribió tiene que tener ficha (para los botones) y,
+        # si Slack lo da, nombre. No lanza.
+        fila = _con_ficha(pendiente, reader)
+        if fila is None:
+            _omitir(pendiente["id"], "bot or deleted user")
+            continue
         if not _reservar(fila["id"], ahora):
             continue
         try:

@@ -281,9 +281,13 @@ def test_the_research_card(conn, slack, nota, cabecera_esperada, texto):
         (
             "alta",
             "🔴 *ACT NOW* · 🗣️ *THEY ASKED · support*",
-            "🔴 Act now · They asked: support · U1",
+            "🔴 Act now · They asked: support · A club member",
         ),
-        ("media", "🟡 *TODAY* · 🗣️ *THEY ASKED · support*", "🟡 Today · They asked: support · U1"),
+        (
+            "media",
+            "🟡 *TODAY* · 🗣️ *THEY ASKED · support*",
+            "🟡 Today · They asked: support · A club member",
+        ),
     ],
 )
 def test_they_asked(conn, slack, confianza, cabecera_esperada, texto):

@@ -10,6 +10,7 @@ from handoff_agent import db, guards, llm
 from handoff_agent.delivery import deliver
 from handoff_agent.signals import alertas
 from handoff_agent.signals.procesar import procesar_pendientes as detector_real
+from handoff_agent.slack_client import SlackUnavailable, UserProfile
 from tests.slack_fakes import FakeReader
 from tests.test_deliver import a_person
 from tests.test_senales import FakeOpenAI, mensaje, persona
@@ -33,6 +34,15 @@ def slack(monkeypatch):
     monkeypatch.setattr(alertas.slack_writer, "post_card", post_card)
     monkeypatch.setattr(alertas.procesar, "procesar_pendientes", list)
     return posted
+
+
+class LectorConNombres(FakeReader):
+    """Un lector para el que todo el mundo tiene perfil: "Name U1", "Name U2"... Así los
+    tests de varias personas pueden decir quién salió en la alerta por su nombre, que es
+    lo único que la tarjeta enseña (nunca el código de usuario)."""
+
+    def user_profile(self, user_id):
+        return UserProfile(user_id, f"Name {user_id}", "", "", False, False)
 
 
 def senal(
@@ -273,11 +283,125 @@ def test_a_person_in_test_mode_gets_no_alert(conn, slack):
     assert estado(ts)["alerta_motivo"] == "test_mode"
 
 
-def test_someone_who_is_not_a_prospect_yet_still_gets_the_alert(conn, slack):
+def ficha_de(user):
+    return db.fetch_one("select * from prospects where slack_user_id = %s", (user,))
+
+
+def botones(alerta):
+    """Los textos de los botones de cada fila de acciones de una alerta."""
+    return [
+        [e["text"]["text"] for e in b["elements"]]
+        for b in alerta["blocks"]
+        if b["type"] == "actions"
+    ]
+
+
+FILA_COMPLETA = ["Contacted", "Discard", "Open in panel", "View original message"]
+
+
+def test_someone_with_no_prospect_row_yet_gets_a_name_and_the_full_button_row(
+    conn, slack, monkeypatch
+):
+    """Lo que vio AG: una alerta "THEY ASKED · recruiting" de alguien a quien el research
+    aún no había llegado salía con `U06L2CT1924` por nombre y solo con "View original
+    message". Ahora se le crea la ficha antes de publicar, con el nombre de su perfil."""
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
+    lector = FakeReader()
+    lector.profiles["U06L2CT1924"] = UserProfile(
+        "U06L2CT1924", "Dana Reyes", "COO at Northwind", "dana@northwind.com", False, False
+    )
+    senal(user="U06L2CT1924", tipo="reclutamiento", cita="we need a recruiter")
+    assert ficha_de("U06L2CT1924") is None
+    assert alertas.publicar_pendientes(lector) == 1
+    (alerta,) = slack
+
+    persona_nueva = ficha_de("U06L2CT1924")
+    assert persona_nueva["full_name"] == "Dana Reyes" and persona_nueva["state"] == "nuevo"
+    assert persona_nueva["email"] == "dana@northwind.com"
+    # El nombre y la empresa del perfil, y ni rastro del código de usuario.
+    assert "*Dana Reyes* — Northwind" in alerta["json"]
+    assert "U06L2CT1924" not in alerta["json"] and "U06L2CT1924" not in alerta["text"]
+    assert alerta["text"].endswith("They asked: recruiting · Dana Reyes")
+    assert "Research is on its way" in alerta["json"]
+    # La fila de siempre, con el id de la ficha recién creada.
+    assert botones(alerta) == [FILA_COMPLETA]
+    (fila,) = [b for b in alerta["blocks"] if b["type"] == "actions"]
+    assert [e.get("value") for e in fila["elements"][:2]] == [str(persona_nueva["id"])] * 2
+    assert fila["elements"][2]["url"] == (
+        f"https://panel.example.com/personas/{persona_nueva['id']}"
+    )
+    # La empresa del título es solo una pista para pintar: no se guarda.
+    assert persona_nueva["company_name"] is None
+    (accion,) = acciones("alerta_publicada")
+    assert str(accion["prospect_id"]) == str(persona_nueva["id"])
+
+
+def test_when_slack_will_not_give_the_profile_the_alert_says_a_club_member(conn, slack):
+    """Sin perfil no hay nombre, pero sí ficha y botones; y nunca el código de usuario."""
+
+    class SinPerfil(FakeReader):
+        def user_profile(self, user_id):
+            raise SlackUnavailable("users_info: internal_error")
+
+    senal(user="UNEW")
+    assert alertas.publicar_pendientes(SinPerfil()) == 1
+    (alerta,) = slack
+    assert "*A club member*" in alerta["json"]
+    assert "UNEW" not in alerta["json"] and "UNEW" not in alerta["text"]
+    assert alerta["text"].endswith("They asked: support · A club member")
+    assert botones(alerta) == [["Contacted", "Discard", "View original message"]]
+    assert ficha_de("UNEW")["full_name"] is None
+
+
+def test_without_a_reader_the_person_still_gets_a_prospect_row_and_the_buttons(conn, slack):
     senal(user="UNEW")
     assert alertas.publicar_pendientes() == 1
-    assert '"action_id": "contactado"' not in slack[0]["json"]
-    assert "Research is on its way" in slack[0]["json"]
+    assert botones(slack[0]) == [["Contacted", "Discard"]]
+    assert "*A club member*" in slack[0]["json"] and "UNEW" not in slack[0]["json"]
+    assert ficha_de("UNEW") is not None
+
+
+def test_a_known_person_with_a_name_costs_no_profile_call(conn, slack):
+    llamadas = []
+
+    class Espia(FakeReader):
+        def user_profile(self, user_id):
+            llamadas.append(user_id)
+            return super().user_profile(user_id)
+
+    persona("U1")
+    senal(user="U1")
+    assert alertas.publicar_pendientes(Espia()) == 1
+    assert llamadas == []
+
+
+def test_a_prospect_row_without_a_name_gets_it_from_the_profile(conn, slack):
+    db.execute("insert into prospects (slack_user_id) values ('U1')")
+    senal(user="U1")
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
+    assert "*Name U1*" in slack[0]["json"]
+    assert ficha_de("U1")["full_name"] == "Name U1"
+
+
+def test_a_bot_gets_no_alert_and_no_prospect_row(conn, slack):
+    lector = FakeReader()
+    lector.profiles["UBOT"] = UserProfile("UBOT", "Zap", "", "", True, False)
+    ts = senal(user="UBOT")
+    assert alertas.publicar_pendientes(lector) == 0
+    assert slack == []
+    assert estado(ts)["alerta_motivo"] == "bot_or_deleted"
+    assert ficha_de("UBOT") is None
+
+
+def test_the_research_that_follows_finds_the_row_and_still_runs(conn, slack):
+    """La ficha creada por la alerta no le quita el research a nadie: en estado `nuevo`
+    el siguiente mensaje se encola igual (`ingest/resolver.py`)."""
+    from handoff_agent.ingest import resolver
+
+    senal(user="UNEW")
+    alertas.publicar_pendientes(LectorConNombres())
+    db.execute("update slack_messages set status = 'nuevo' where user_id = 'UNEW'")
+    assert resolver.resolve_pending().enqueued == 1
 
 
 # -- paradas del sistema -------------------------------------------------------------
@@ -507,7 +631,7 @@ def test_a_thread_reply_without_high_confidence_never_alerts(conn, slack):
     hilo = principal_hilo()
     media = respuesta_hilo(hilo, "U1", 0.5, confianza="media")
     baja = respuesta_hilo(hilo, "U2", 0.4, confianza="baja")
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     assert slack == []
     for ts in (media, baja):
         fila = estado(ts)
@@ -520,7 +644,7 @@ def test_a_thread_reply_without_high_confidence_never_alerts(conn, slack):
 def test_a_top_level_signal_with_medium_confidence_still_alerts(conn, slack):
     """Regresión: la exigencia de confianza alta es solo para los hilos."""
     ts = senal(confianza="media")
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     assert estado(ts)["alerta_estado"] == "publicada"
 
 
@@ -531,7 +655,7 @@ def test_three_replies_in_one_thread_become_one_alert_with_three_names(conn, sla
         respuesta_hilo(hilo, "U2", 0.5, cita="we're looking for this too"),
         respuesta_hilo(hilo, "U3", 0.4, cita="same problem, need 3 SDRs"),
     ]
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     (alerta,) = slack
     texto = alerta["json"]
     assert "In a thread:" in texto
@@ -541,10 +665,10 @@ def test_three_replies_in_one_thread_become_one_alert_with_three_names(conn, sla
         ("U2", "we're looking for this too"),
         ("U3", "same problem, need 3 SDRs"),
     ):
-        assert f"*{nombre}*" in texto and cita in texto
+        assert f"*Name {nombre}*" in texto and cita in texto
     # El orden es el del hilo: la primera que respondió va primero.
-    assert texto.index("*U1*") < texto.index("*U2*") < texto.index("*U3*")
-    assert alerta["text"] == "🔴 Act now · They asked in a thread: sales · U1 +2"
+    assert texto.index("*Name U1*") < texto.index("*Name U2*") < texto.index("*Name U3*")
+    assert alerta["text"] == "🔴 Act now · They asked in a thread: sales · Name U1 +2"
     # Las tres señales quedan con la misma alerta.
     filas = [estado(ts) for ts in tses]
     assert {(f["alerta_estado"], f["alerta_channel_id"], f["alerta_ts"]) for f in filas} == {
@@ -559,15 +683,15 @@ def test_the_same_person_replying_twice_is_one_entry(conn, slack):
     primera = respuesta_hilo(hilo, "U1", 0.6, cita="we need the same")
     segunda = respuesta_hilo(hilo, "U1", 0.5, cita="actually we need 4 of them")
     otra = respuesta_hilo(hilo, "U2", 0.4, cita="we need this too")
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     texto = slack[0]["json"]
-    assert texto.count("*U1*") == 1
+    assert texto.count("*Name U1*") == 1
     assert "we need the same" in texto and "actually we need 4" not in texto
     assert estado(primera)["alerta_estado"] == estado(otra)["alerta_estado"] == "publicada"
     fila = estado(segunda)
     assert (fila["alerta_estado"], fila["alerta_motivo"]) == ("omitida", "thread_same_person")
     # Y en la vuelta siguiente no sale nada más de ese hilo.
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
 
 
 def test_a_grouped_alert_counts_once_against_the_daily_cap(conn, slack, restore_config):
@@ -578,12 +702,12 @@ def test_a_grouped_alert_counts_once_against_the_daily_cap(conn, slack, restore_
     suelta = senal(user="V1", horas=1)
     espera = senal(user="V2", horas=2)
     # El hilo (tres personas) y una suelta: dos alertas, no cuatro.
-    assert alertas.publicar_pendientes() == 2
+    assert alertas.publicar_pendientes(LectorConNombres()) == 2
     assert len(slack) == 2
     assert estado(suelta)["alerta_estado"] == "publicada"
     assert estado(espera)["alerta_estado"] is None
     assert alertas._publicadas_desde(alertas._inicio_del_dia(datetime.now(UTC))) == 2
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
 
 
 def test_a_reserved_group_also_counts_once(conn, slack):
@@ -611,8 +735,8 @@ def test_the_parent_author_is_not_alerted_again_for_their_own_reply(conn, slack,
     )
     propia = respuesta_hilo(hilo, "UP", 0.5, cita="still need them!")
     ajena = respuesta_hilo(hilo, "U2", 0.4, cita="we need the same")
-    assert alertas.publicar_pendientes() == 1
-    assert "*UP*" not in slack[0]["json"] and "*U2*" in slack[0]["json"]
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
+    assert "*Name UP*" not in slack[0]["json"] and "*Name U2*" in slack[0]["json"]
     assert estado(propia)["alerta_motivo"] == "thread_same_person"
     assert estado(ajena)["alerta_estado"] == "publicada"
 
@@ -621,9 +745,9 @@ def test_one_alert_per_person_per_thread_across_rounds(conn, slack, restore_conf
     db.execute("update config set value = '0'::jsonb where key = 'alertas_dias_misma_persona'")
     hilo = principal_hilo()
     respuesta_hilo(hilo, "U1", 0.6, cita="we need the same")
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     otra_vez = respuesta_hilo(hilo, "U1", 0.3, cita="we still need it")
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     assert estado(otra_vez)["alerta_motivo"] == "thread_same_person"
 
 
@@ -637,8 +761,8 @@ def test_the_per_person_window_still_applies_inside_a_thread(conn, slack):
     hilo = principal_hilo()
     u1 = respuesta_hilo(hilo, "U1", 0.6)
     respuesta_hilo(hilo, "U2", 0.5)
-    assert alertas.publicar_pendientes() == 1
-    assert "*U1*" not in slack[0]["json"] and "*U2*" in slack[0]["json"]
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
+    assert "*Name U1*" not in slack[0]["json"] and "*Name U2*" in slack[0]["json"]
     assert estado(u1)["alerta_motivo"] == "same_person_window"
 
 
@@ -649,7 +773,7 @@ def test_a_discarded_or_test_mode_replier_is_left_out_of_the_group(conn, slack):
     hilo = principal_hilo()
     u1 = respuesta_hilo(hilo, "U1", 0.6)
     u2 = respuesta_hilo(hilo, "U2", 0.5)
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     assert slack == []
     assert estado(u1)["alerta_motivo"] == "discarded"
     assert estado(u2)["alerta_motivo"] == "test_mode"
@@ -659,13 +783,13 @@ def test_at_most_five_names_and_the_rest_wait_for_the_next_round(conn, slack):
     hilo = principal_hilo()
     tses = [respuesta_hilo(hilo, f"U{i}", 0.9 - i / 10, cita=f"we need {i} reps") for i in range(7)]
     # La primera vuelta saca cinco; las dos que no cupieron siguen pendientes.
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     assert [estado(ts)["alerta_estado"] for ts in tses] == ["publicada"] * 5 + [None] * 2
     # Y salen en la vuelta siguiente, en otra alerta del mismo hilo.
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     primera, segunda = slack
-    assert [f"*U{i}*" in primera["json"] for i in range(7)] == [True] * 5 + [False] * 2
-    assert "*U5*" in segunda["json"] and "*U6*" in segunda["json"]
+    assert [f"*Name U{i}*" in primera["json"] for i in range(7)] == [True] * 5 + [False] * 2
+    assert "*Name U5*" in segunda["json"] and "*Name U6*" in segunda["json"]
     assert all(estado(ts)["alerta_estado"] == "publicada" for ts in tses)
 
 
@@ -677,16 +801,20 @@ def test_each_person_gets_a_link_to_their_own_reply(conn, slack):
     texto = slack[0]["json"]
     for ts in (u1, u2):
         assert f"https://fake.slack.com/archives/C1/p{ts.replace('.', '')}" in texto
-    assert texto.count("View reply") == 2
-    # Ningún botón que repinte la tarjeta y se lleve los de los demás.
-    assert '"action_id": "contactado"' not in texto
+    # Cada persona, su fila: la misma de todos los avisos, con su id en el `block_id`
+    # para que un clic no se lleve los botones de la otra.
+    assert botones(slack[0]) == [["Contacted", "Discard", "View original message"]] * 2
+    filas = [b for b in slack[0]["blocks"] if b["type"] == "actions"]
+    assert [f["block_id"] for f in filas] == [
+        f"persona:{ficha_de(uid)['id']}" for uid in ("U1", "U2")
+    ]
 
 
 def test_a_slack_failure_releases_the_whole_group_and_it_goes_out_once(conn, slack, monkeypatch):
     hilo = principal_hilo()
     tses = [respuesta_hilo(hilo, "U1", 0.6), respuesta_hilo(hilo, "U2", 0.5)]
     failing(monkeypatch)
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     for ts in tses:
         assert (estado(ts)["alerta_estado"], estado(ts)["alerta_intentos"]) == (None, 1)
     posted = []
@@ -695,8 +823,8 @@ def test_a_slack_failure_releases_the_whole_group_and_it_goes_out_once(conn, sla
         "post_card",
         lambda blocks, text: posted.append(text) or ("CHANDOFF", "1700000000.000009"),
     )
-    assert alertas.publicar_pendientes() == 1
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     assert len(posted) == 1
     assert {estado(ts)["alerta_ts"] for ts in tses} == {"1700000000.000009"}
 
@@ -713,9 +841,9 @@ def test_a_failure_noting_a_group_never_duplicates_it(conn, slack, monkeypatch):
 
     with monkeypatch.context() as parcial:
         parcial.setattr(alertas.db, "execute", execute)
-        assert alertas.publicar_pendientes() == 1
+        assert alertas.publicar_pendientes(LectorConNombres()) == 1
     assert {estado(ts)["alerta_estado"] for ts in tses} == {"reservada"}
-    assert alertas.publicar_pendientes() == 0
+    assert alertas.publicar_pendientes(LectorConNombres()) == 0
     assert len(slack) == 1
 
 
@@ -737,10 +865,10 @@ def test_a_thread_goes_from_slack_to_one_alert_through_the_real_detector(conn, s
             "values ('C1', %s, %s, %s, %s, 'pendiente_scoring')",
             (f"{time.time() - horas * 3600:.6f}", user, texto, hilo),
         )
-    assert alertas.publicar_pendientes() == 1
+    assert alertas.publicar_pendientes(LectorConNombres()) == 1
     texto = slack[0]["json"]
     assert "In a thread:" in texto and "Anyone recommend a closer agency?" in texto
-    assert "*U2*" in texto and "*U3*" in texto and "*U1*" not in texto
+    assert "*Name U2*" in texto and "*Name U3*" in texto and "*Name U1*" not in texto
     assert (
         db.fetch_one("select count(*) as n from message_signals where thread_ts = %s", (hilo,))["n"]
         == 3

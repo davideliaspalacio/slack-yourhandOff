@@ -11,14 +11,20 @@ alerta por señal, respetando cuatro frenos y las paradas del sistema:
   `zona_horaria` igual que el SMS. Una señal que no cabe hoy sigue pendiente y
   se publica mañana si todavía no ha caducado por edad.
 - Una alerta por persona y periodo (`alertas_dias_misma_persona`, 7), por
-  `slack_user_id`: así cuenta también para quien aún no es un prospect.
+  `slack_user_id`.
 - Nunca a un descartado. A diferencia de `sms.maybe_send`, un *contactado* sí
   recibe alerta (una necesidad nueva de alguien ya contactado es justo el
   momento de volver), así que aquí no se usa `NO_ALERT_STATES`.
 
+Quien escribe puede no tener ficha todavía (la crea el research, que va minutos
+por detrás). Antes de publicar se le asegura una (`signals/ficha.py`, por el mismo
+camino que el research): sin ella la alerta salía sin "Contacted"/"Discard"/"Open
+in panel" y con el código de usuario de Slack donde va el nombre. A un bot o a una
+cuenta borrada no se le avisa (`bot_or_deleted`).
+
 Dónde queda anotado: en las columnas `alerta_*` de `message_signals` (migración
-0022), no en `deliveries`. Allí `prospect_id` y `band` son obligatorios y una
-señal puede venir de alguien que aún no es prospect; en cambio la fila de la
+0022), no en `deliveries`. Allí `prospect_id` y `band` son obligatorios y aquí no
+hay banda; en cambio la fila de la
 señal responde sola a "¿se publicó ya?": `alerta_estado` es `publicada` (con
 `alerta_channel_id`/`alerta_ts`), `omitida` (con `alerta_motivo`), `reservada`
 (en curso, o atascada tras un fallo al anotar) o nulo (pendiente).
@@ -56,7 +62,7 @@ from zoneinfo import ZoneInfo
 from .. import db, db_config, guards, ledger
 from ..config import load_settings
 from ..delivery import alerta_card, prioridad, slack_writer
-from . import procesar
+from . import ficha, procesar
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +78,8 @@ MOTIVO_MISMA_PERSONA = "same_person_window"
 # alerta, igual que no sale su tarjeta de research.
 MOTIVO_SIN_TARJETA = "test_mode"
 MOTIVO_FALLO = "publish_failed"
+# Un bot o una cuenta borrada: no hay persona a la que contactar ni ficha que crear.
+MOTIVO_BOT = "bot_or_deleted"
 # Hilos: una respuesta sin confianza alta no avisa, y una persona sale una sola
 # vez por hilo (aunque responda dos veces, o sea la autora del principal).
 MOTIVO_HILO_CONFIANZA = "thread_low_confidence"
@@ -299,10 +307,28 @@ def _persona_y_motivo(senal: dict, ventana: datetime) -> tuple[dict | None, str 
     return persona, None
 
 
+def _con_ficha(senal: dict, persona: dict | None, reader) -> tuple[dict | None, str | None]:
+    """La fila de `prospects` con la que se pinta la alerta y, si no hay que avisar, el
+    motivo. Va después de los frenos (no se lee el perfil de Slack de quien no va a
+    recibir alerta) y antes de reservar.
+
+    La empresa del título de Slack entra solo en la copia que se pinta, no en la base:
+    es una pista hasta que el research diga la de verdad."""
+    dato = ficha.asegurar(senal["slack_user_id"], reader, persona)
+    if dato.es_bot:
+        return dato.persona, MOTIVO_BOT
+    persona = dato.persona
+    if persona is not None and dato.empresa and not persona.get("company_name"):
+        persona = {**persona, "company_name": dato.empresa}
+    return persona, None
+
+
 def _publicar_suelta(senal: dict, reader, ventana: datetime) -> bool | None:
     """Un mensaje principal: una alerta por señal, como siempre. None si no se
     publicó nada (omitida, o reservada por otro), True/False según Slack."""
     persona, motivo = _persona_y_motivo(senal, ventana)
+    if not motivo:
+        persona, motivo = _con_ficha(senal, persona, reader)
     if motivo:
         _omitir(senal["id"], motivo)
         return None
@@ -362,6 +388,8 @@ def _publicar_hilo(grupo: list[dict], reader, ventana: datetime) -> bool | None:
             _omitir(senal["id"], MOTIVO_HILO_REPETIDA)
             continue
         persona, motivo = _persona_y_motivo(senal, ventana)
+        if not motivo:
+            persona, motivo = _con_ficha(senal, persona, reader)
         if motivo:
             _omitir(senal["id"], motivo)
             continue

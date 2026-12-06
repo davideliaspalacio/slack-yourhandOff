@@ -259,7 +259,7 @@ def deliver_for(prospect_id: str, reader, reason: str | None = None) -> str | No
     )
     band_label = BAND_NOTIFICATION_LABELS.get(band, band.capitalize())
     summary = prioridad.resumen(
-        f"{band_label} signal: {person['full_name'] or person['slack_user_id']}", nivel
+        f"{band_label} signal: {card.nombre_visible(person['full_name'])}", nivel
     )
 
     try:

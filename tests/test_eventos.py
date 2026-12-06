@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from handoff_agent import db, llm
+from handoff_agent.delivery import card
 from handoff_agent.signals import eventos
 from tests.slack_fakes import FakeReader
 
@@ -148,7 +149,11 @@ def test_a_mention_from_someone_unknown_still_alerts(conn, lector, slack):
     """Quien menciona a AG puede no estar investigado todavía: se avisa igual."""
     mensaje(f"<@{DUENO}> hi there", user="UNUEVO")
     assert eventos.publicar_pendientes(lector) == 1
-    assert "UNUEVO" in slack[0]["json"]
+    # Sin perfil que leer (este lector no sabe) sale como "A club member": nunca con el
+    # código de usuario, y con ficha para que los botones tengan a quién aplicarse.
+    assert "*A club member*" in slack[0]["json"]
+    assert "UNUEVO" not in slack[0]["json"] and "UNUEVO" not in slack[0]["text"]
+    assert textos_de_botones(slack[0]) == ["Contacted", "Discard", "View original message"]
 
 
 # ---------------------------------------------------------------------------------
@@ -369,8 +374,10 @@ def test_a_mention_and_an_introduction_do_not_look_alike(conn, lector, slack, re
 
     assert "YOU WERE MENTIONED" in mencion["json"] and "NEW INTRODUCTION" not in mencion["json"]
     assert "NEW INTRODUCTION" in intro["json"] and "YOU WERE MENTIONED" not in intro["json"]
-    assert tipos(mencion) == ["section", "context"]
+    assert tipos(mencion) == ["section", "context", "actions"]
     assert tipos(intro) == ["section", "section", "section", "section", "actions"]
+    # Y los dos con la misma fila de botones, la de todos los avisos sobre una persona.
+    assert textos_de_botones(mencion) == textos_de_botones(intro) == FILA
     # Y cada uno dice cuánto corre (0039), igual en los dos y sin tapar el tipo.
     assert mencion["text"].startswith("🟡 Today · Mention: Mike Black tagged you")
     assert intro["text"] == "🟡 Today · New introduction: Mike Black — say hi"
@@ -406,15 +413,64 @@ def test_an_introduction_asks_to_say_hi_with_a_greeting_ready_to_copy(
     )
 
 
-def test_the_introduction_button_opens_the_intro(conn, lector, slack, restore_config):
+FILA = ["Contacted", "Discard", "View original message"]
+
+
+def textos_de_botones(aviso):
+    return [
+        e["text"]["text"] for b in bloques(aviso) if b["type"] == "actions" for e in b["elements"]
+    ]
+
+
+def test_the_introduction_carries_the_shared_row_and_opens_the_intro(
+    conn, lector, slack, restore_config, monkeypatch
+):
+    """Alguien nuevo se presenta: todavía no tiene ficha. Se le crea al publicar, y el
+    aviso lleva la fila de todos, con "View original message" abriendo la presentación."""
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
     con_canal_de_intros(conn)
     ts = mensaje("Hi everyone", canal=CANAL)
     eventos.publicar_pendientes(lector)
-    (boton,) = bloques(slack[0])[-1]["elements"]
-    assert boton["text"]["text"] == "Open intro in Slack"
-    assert boton["url"] == lector.permalink(CANAL, ts)
-    # Solo abre un enlace: no hay nada que mande un mensaje al club.
-    assert "value" not in boton
+    ficha = db.fetch_one("select id::text as id from prospects where slack_user_id = 'UMIKE'")
+    fila = bloques(slack[0])[-1]
+    assert fila == card.bloque_botones(ficha["id"], lector.permalink(CANAL, ts))
+    assert [e["text"]["text"] for e in fila["elements"]] == [
+        "Contacted",
+        "Discard",
+        "Open in panel",
+        "View original message",
+    ]
+    # El enlace solo abre el mensaje: no hay nada que mande un mensaje al club.
+    assert "value" not in fila["elements"][-1]
+    # El evento queda enlazado a la ficha recién creada.
+    evento = db.fetch_one("select prospect_id::text as p from eventos_canal")
+    assert evento["p"] == ficha["id"]
+
+
+def test_someone_new_is_named_from_their_slack_profile_and_gets_a_prospect_row(
+    conn, slack, restore_config
+):
+    con_canal_de_intros(conn)
+    lector = FakeReader(owner=DUENO)
+    lector.add_profile("UMIKE", "Mike Black", title="CEO at Hauler")
+    mensaje("Hi everyone", canal=CANAL)
+    assert eventos.publicar_pendientes(lector) == 1
+    assert "*Mike Black* — Hauler" in slack[0]["json"]
+    assert "UMIKE" not in slack[0]["json"]
+    fila = db.fetch_one("select full_name, state from prospects where slack_user_id = 'UMIKE'")
+    assert (fila["full_name"], fila["state"]) == ("Mike Black", "nuevo")
+
+
+def test_a_bot_is_not_announced(conn, slack, restore_config):
+    con_canal_de_intros(conn)
+    lector = FakeReader(owner=DUENO)
+    lector.add_profile("UMIKE", "Zap", is_bot=True)
+    mensaje("Hi everyone", canal=CANAL)
+    assert eventos.publicar_pendientes(lector) == 0
+    assert slack == []
+    evento = db.fetch_one("select estado, motivo from eventos_canal")
+    assert (evento["estado"], evento["motivo"]) == ("omitida", "bot or deleted user")
+    assert db.fetch_one("select 1 as hay from prospects where slack_user_id = 'UMIKE'") is None
 
 
 @pytest.mark.parametrize(

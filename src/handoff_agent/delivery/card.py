@@ -232,11 +232,102 @@ def _quote(text: str) -> str:
 quote = _quote
 
 
+# Lo que se lee donde iría el nombre cuando de verdad no se sabe (Slack no contestó por
+# el perfil). Nunca el código de usuario: `U06L2CT1924` no le dice nada a quien lo lee.
+# `web/app.py` lo busca tal cual para poner el nombre en cuanto se conozca.
+SIN_NOMBRE = "A club member"
+# Los `block_id` de la fila de botones de una persona y de la nota que la sustituye tras
+# un clic. Con ellos el receptor sabe qué fila se pulsó en una tarjeta con varias
+# personas (la alerta de un hilo) y no se lleva los botones de las demás.
+BLOQUE_PERSONA = "persona:"
+BLOQUE_HECHO = "hecho:"
+
+
+def nombre_visible(*candidatos: object) -> str:
+    """El primer nombre que haya, escapado y recortado; sin ninguno, `SIN_NOMBRE`.
+
+    Es el único sitio que decide qué se enseña cuando falta el nombre, para que ninguna
+    tarjeta vuelva a caer al código de usuario de Slack."""
+    for candidato in candidatos:
+        if isinstance(candidato, str) and candidato.strip():
+            return _escape_and_cap(candidato.strip(), NAME_CHARS)
+    return SIN_NOMBRE
+
+
+def botones_persona(prospect_id: object, permalink: str | None = None) -> list[dict]:
+    """La fila de botones de CUALQUIER aviso sobre una persona, siempre la misma y en el
+    mismo orden: "Contacted", "Discard", "Open in panel", "View original message".
+
+    AG vio dos alertas seguidas con botones distintos (una con los cuatro, otra solo con
+    el enlace): cada tarjeta montaba su fila a mano y se habían separado. Ahora todas
+    (`card.build`, `alerta_card.build`/`build_hilo`, `signals/eventos.py`,
+    `signals/miembros.py`) piden la fila aquí.
+
+    Los dos primeros llevan el id de la persona en `value` (un uuid, 36 caracteres; el
+    tope de Slack es 2000) y los `action_id` que `web/app.py` ya entiende. Los dos
+    enlaces solo salen si hay una URL que pase `_is_safe_link`: el del panel necesita
+    `settings.panel_url`, y el del mensaje, el permalink que dio Slack. Cuatro botones,
+    lejos de los 25 elementos que admite un bloque de acciones."""
+    elements: list[dict] = []
+    person_id = str(prospect_id or "")
+    if person_id:
+        elements += [
+            {
+                "type": "button",
+                "action_id": "contactado",
+                "text": {"type": "plain_text", "text": "Contacted"},
+                "value": person_id,
+                "style": "primary",
+            },
+            {
+                "type": "button",
+                "action_id": "descartar",
+                "text": {"type": "plain_text", "text": "Discard"},
+                "value": person_id,
+                "style": "danger",
+            },
+        ]
+        panel_url = load_settings().panel_url
+        panel_link = f"{panel_url}/personas/{person_id}" if panel_url else None
+        if _is_safe_link(panel_link):
+            elements.append(
+                {
+                    "type": "button",
+                    "action_id": "abrir_panel",
+                    "text": {"type": "plain_text", "text": "Open in panel"},
+                    "url": panel_link,
+                }
+            )
+    if _is_safe_link(permalink):
+        elements.append(
+            {
+                "type": "button",
+                "action_id": "ver_original",
+                "text": {"type": "plain_text", "text": "View original message"},
+                "url": permalink,
+            }
+        )
+    return elements
+
+
+def bloque_botones(prospect_id: object, permalink: str | None = None) -> dict | None:
+    """La fila de `botones_persona` como bloque de acciones, o None si no hay ningún
+    botón que pintar (Slack rechaza un bloque de acciones vacío). El `block_id` lleva el
+    id de la persona: es único dentro de una tarjeta porque nadie sale dos veces en la
+    misma, y Slack lo devuelve con el clic."""
+    elements = botones_persona(prospect_id, permalink)
+    if not elements:
+        return None
+    bloque: dict = {"type": "actions", "elements": elements}
+    if prospect_id:
+        bloque["block_id"] = f"{BLOQUE_PERSONA}{prospect_id}"
+    return bloque
+
+
 def _headline(person: dict, dossier: dict, band: str) -> str:
     persona = dossier.get("persona") or {}
     empresa = dossier.get("empresa") or {}
-    raw_name = persona.get("nombre") or person.get("full_name") or person["slack_user_id"]
-    name = _escape_and_cap(raw_name, NAME_CHARS)
+    name = nombre_visible(persona.get("nombre"), person.get("full_name"))
     role = _escape_and_cap(persona.get("cargo"), ROLE_CHARS)
     raw_company = empresa.get("nombre") or person.get("company_name")
     company = _escape_and_cap(raw_company, COMPANY_CHARS)
@@ -489,44 +580,8 @@ def build(
     if proveedor_block:
         blocks.append(proveedor_block)
 
-    elements = [
-        {
-            "type": "button",
-            "action_id": "contactado",
-            "text": {"type": "plain_text", "text": "Contacted"},
-            "value": str(person["id"]),
-            "style": "primary",
-        },
-        {
-            "type": "button",
-            "action_id": "descartar",
-            "text": {"type": "plain_text", "text": "Discard"},
-            "value": str(person["id"]),
-            "style": "danger",
-        },
-    ]
-    settings = load_settings()
-    if settings.panel_url:
-        panel_link = f"{settings.panel_url}/personas/{person['id']}"
-        if _is_safe_link(panel_link):
-            elements.append(
-                {
-                    "type": "button",
-                    "action_id": "abrir_panel",
-                    "text": {"type": "plain_text", "text": "Open in panel"},
-                    "url": panel_link,
-                }
-            )
-    if permalink:
-        elements.append(
-            {
-                "type": "button",
-                "action_id": "ver_original",
-                "text": {"type": "plain_text", "text": "View original message"},
-                "url": permalink,
-            }
-        )
-    blocks.append({"type": "actions", "elements": elements})
+    # La fila de siempre, la misma que en cualquier otro aviso sobre una persona.
+    blocks.append(bloque_botones(person["id"], permalink))
     # El mismo mensaje, para el teléfono (0041): el botón de arriba abre el navegador.
     en_la_app = enlace_app.bloque(enlace_app.de_mensaje(permalink))
     if en_la_app:

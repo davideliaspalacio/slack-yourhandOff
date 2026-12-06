@@ -437,7 +437,52 @@ def test_person_without_full_name_or_company_name_still_gets_a_headline():
     blocks = card.build(person, dossier, "alta", None, None)
     header = next(b for b in blocks if b["type"] == "section")
     assert header["text"]["text"].strip() != ""
-    assert "U1" in header["text"]["text"]
+    # Nunca el código de usuario de Slack donde va el nombre.
+    assert "*A club member*" in header["text"]["text"]
+    assert "U1" not in header["text"]["text"]
+
+
+def test_the_research_card_carries_the_shared_button_row(monkeypatch):
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
+    permalink = "https://foundersclub.slack.com/archives/C1/p1726000000000100"
+    blocks = card.build(PERSON, DOSSIER, "alta", MESSAGE, permalink)
+    (fila,) = [b for b in blocks if b["type"] == "actions"]
+    assert fila == card.bloque_botones(PERSON["id"], permalink)
+    assert [e["text"]["text"] for e in fila["elements"]] == [
+        "Contacted",
+        "Discard",
+        "Open in panel",
+        "View original message",
+    ]
+
+
+def test_the_shared_row_keeps_what_the_receiver_expects(monkeypatch):
+    """Los `action_id` y el `value` (el id de la persona) son el contrato con
+    `web/app.py`; los dos enlaces solo salen con una URL segura."""
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
+    pid = "11111111-1111-1111-1111-111111111111"
+    fila = card.botones_persona(pid, "https://x.slack.com/archives/C1/p1")
+    assert [(e["action_id"], e.get("value"), e.get("url")) for e in fila] == [
+        ("contactado", pid, None),
+        ("descartar", pid, None),
+        ("abrir_panel", None, f"https://panel.example.com/personas/{pid}"),
+        ("ver_original", None, "https://x.slack.com/archives/C1/p1"),
+    ]
+    # Un enlace que podría romper `<url|texto>` o que no es http(s) no se pinta.
+    inseguros = card.botones_persona(pid, "javascript:alert(1)")
+    assert [e["action_id"] for e in inseguros] == ["contactado", "descartar", "abrir_panel"]
+    monkeypatch.delenv("PANEL_URL")
+    assert [e["action_id"] for e in card.botones_persona(pid)] == ["contactado", "descartar"]
+    # Sin persona no hay botones de estado, y sin ningún botón no hay bloque.
+    assert card.botones_persona(None) == [] and card.bloque_botones(None) is None
+    assert card.bloque_botones(pid)["block_id"] == f"persona:{pid}"
+
+
+def test_the_name_falls_back_to_a_club_member_and_is_escaped():
+    assert card.nombre_visible(None, "", "  ") == "A club member"
+    assert card.nombre_visible(None, " Ada Ruiz ") == "Ada Ruiz"
+    assert card.nombre_visible("<!channel>") == "&lt;!channel&gt;"
+    assert len(card.nombre_visible("x" * 5000)) == card.NAME_CHARS
 
 
 def _assert_card_under_limits_no_syntax_leak(blocks):

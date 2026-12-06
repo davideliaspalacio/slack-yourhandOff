@@ -46,8 +46,7 @@ from zoneinfo import ZoneInfo
 from .. import canales, db, db_config, ledger
 from ..config import load_settings
 from ..delivery import bands, card, linkedin, prioridad, slack_writer
-from ..ingest.profile_hints import company_from_title
-from . import eventos
+from . import eventos, ficha
 
 logger = logging.getLogger(__name__)
 
@@ -188,23 +187,23 @@ def _liberar(miembro_id: str, motivo: str) -> None:
 
 
 def _identidad(fila: dict, reader) -> tuple[str | None, str | None, bool]:
-    """(nombre, empresa, es_bot). Con ficha, lo de la ficha: el research ya leyó el
-    perfil y ya descartó a los bots. Sin ficha se lee el perfil de Slack (`users.info`,
-    una lectura): de ahí sale el nombre y, de paso, si es un bot o una cuenta borrada, a
-    los que no se da la bienvenida. Si Slack no contesta, el aviso sale sin nombre."""
-    nombre = (fila.get("full_name") or "").strip() or None
+    """(nombre, empresa, es_bot), y de paso la ficha asegurada: deja en `fila` su
+    `prospect_id`, que es lo que necesitan los botones del aviso.
+
+    Con ficha y nombre, lo de la ficha: el research ya leyó el perfil y ya descartó a
+    los bots. Si falta alguna de las dos cosas (el research no llegó a tiempo) se lee el
+    perfil de Slack y se crea la ficha por el mismo camino que el research
+    (`ficha.asegurar`): de ahí sale el nombre y, de paso, si es un bot o una cuenta
+    borrada, a los que no se da la bienvenida. Si Slack no contesta, el aviso sale sin
+    nombre (`card.SIN_NOMBRE`), pero con ficha y con sus botones."""
     empresa = (fila.get("company_name_override") or fila.get("company_name") or "").strip() or None
-    if nombre:
-        return nombre, empresa, False
-    try:
-        perfil = reader.user_profile(fila["slack_user_id"])
-    except Exception:  # noqa: BLE001 - el nombre es un extra del aviso
-        logger.warning("miembro nuevo %s: sin perfil de Slack", fila["slack_user_id"])
-        return None, empresa, False
-    if perfil.is_bot or perfil.deleted:
+    dato = ficha.asegurar(fila["slack_user_id"], reader)
+    if dato.es_bot:
         return None, None, True
-    nombre = (perfil.real_name or "").strip() or None
-    return nombre, empresa or company_from_title(perfil.title), False
+    if dato.persona is not None:
+        fila["prospect_id"] = fila.get("prospect_id") or dato.prospect_id
+    nombre = (fila.get("full_name") or "").strip() or dato.nombre
+    return nombre, empresa or dato.empresa, False
 
 
 def _linea_dossier(fila: dict, dossier: dict) -> str:
@@ -264,6 +263,12 @@ def _aviso(
     conectar = linkedin.linea(dossier, nombre, empresa, fila.get("research_links"))
     if conectar:
         bloques.append(eventos.seccion(conectar))
+    # La fila de siempre, la misma que en cualquier otro aviso sobre una persona, también
+    # cuando la bienvenida es solo un FYI. Sin "View original message": aquí no hay
+    # mensaje, solo alguien que entró.
+    botones = card.bloque_botones(fila.get("prospect_id"))
+    if botones:
+        bloques.append(botones)
     return bloques, prioridad.resumen(f"New member: {nombre_visible} — welcome them", nivel)
 
 

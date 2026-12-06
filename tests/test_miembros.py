@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from handoff_agent import db
+from handoff_agent.delivery import card
 from handoff_agent.ingest import loop, queue, watcher
 from handoff_agent.signals import miembros
 from tests.slack_fakes import FakeReader
@@ -378,12 +379,27 @@ def test_it_is_audited_and_costs_nothing(conn, reader, slack):
 
 
 def test_it_has_its_own_header_and_shape(conn, reader, slack):
-    """Ni tarjeta de research ni presentación: cabecera propia, sin cita y sin botones."""
+    """Ni tarjeta de research ni presentación: cabecera propia y sin cita. Los botones
+    son los de todos los avisos sobre una persona, también cuando es solo un FYI."""
     entra(reader)
     research_hecho()
     miembros.publicar_pendientes(reader)
     bloques = json.loads(slack[0]["json"])
-    assert [b["type"] for b in bloques] == ["section", "context", "section", "section"]
+    assert [b["type"] for b in bloques] == [
+        "section",
+        "context",
+        "section",
+        "section",
+        "actions",
+    ]
+    # Sin research no había ficha: se crea al publicar, con el nombre del perfil, y sus
+    # botones llevan su id. Sin "View original message": no hay mensaje que abrir.
+    ficha_nueva = db.fetch_one(
+        "select id::text as id, full_name from prospects where slack_user_id = 'UDANA'"
+    )
+    assert ficha_nueva["full_name"] == "Dana Reyes"
+    assert bloques[4] == card.bloque_botones(ficha_nueva["id"])
+    assert [e["text"]["text"] for e in bloques[4]["elements"]] == ["Contacted", "Discard"]
     # Sin research no se sabe si encaja: es para estar al tanto, "FYI" (0039).
     assert bloques[0]["text"]["text"].startswith("⚪ *FYI* · 🆕 *NEW MEMBER · welcome them*")
     assert "Welcome them" in bloques[2]["text"]["text"]
@@ -410,13 +426,16 @@ def test_a_hostile_profile_cannot_ping_the_channel(conn, reader, slack):
 
 
 def test_without_a_slack_profile_it_still_goes_out(conn, slack):
-    """Slack no contesta por el perfil: sale con el código, y sin enlace de LinkedIn
-    porque no hay nombre con el que buscar."""
+    """Slack no contesta por el perfil: sale como "A club member" (nunca con el código
+    de usuario), sin enlace de LinkedIn porque no hay nombre con el que buscar, y con
+    sus botones."""
     lector = FakeReader()
     entra(lector, user="UFANTASMA")
     research_hecho("UFANTASMA")
     assert miembros.publicar_pendientes(lector) == 1
-    assert "*UFANTASMA*" in slack[0]["json"] and "LinkedIn" not in slack[0]["json"]
+    assert "*A club member*" in slack[0]["json"] and "LinkedIn" not in slack[0]["json"]
+    assert "UFANTASMA" not in slack[0]["json"] and "UFANTASMA" not in slack[0]["text"]
+    assert '"action_id": "descartar"' in slack[0]["json"]
 
 
 # ---------------------------------------------------------------------------------

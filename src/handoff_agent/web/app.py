@@ -53,7 +53,7 @@ from starlette.routing import Route
 
 from .. import chat_envio, db, ledger
 from ..config import Settings, load_settings
-from ..delivery import acciones_linea, prioridad, seguimiento_canal, slack_writer
+from ..delivery import acciones_linea, card, prioridad, seguimiento_canal, slack_writer
 from ..delivery.card import _escape_mrkdwn
 from ..ingest import queue
 from ..mcp_remoto import mcp as mcp_remoto
@@ -228,16 +228,95 @@ def _quitar_prioridad(blocks: list) -> None:
         blocks[0] = {**primero, "text": {**texto, "text": prioridad.sin_marca(texto["text"])}}
 
 
-def _repaint(channel: str, message: dict | None, note_text: str) -> None:
+def _es_acciones(block: dict) -> bool:
+    return block.get("type") == "actions"
+
+
+def _con_botones_de_estado(block: dict) -> bool:
+    """Si a esta fila le queda algún botón de los que cambian a una persona. Una fila
+    solo de enlaces ("Open in panel", "View original message") no cuenta."""
+    elementos = block.get("elements")
+    return _es_acciones(block) and any(
+        isinstance(e, dict) and (e.get("action_id") in NEW_STATE) for e in elementos or []
+    )
+
+
+def _poner_nombre(blocks: list, hasta: int, person: dict | None) -> None:
+    """Si la tarjeta salió sin nombre (`card.SIN_NOMBRE`: Slack no contestó por el perfil
+    al publicarla) y ya se sabe, lo pone. Es el momento en que la tarjeta se reescribe,
+    así que es cuando puede corregirse.
+
+    Busca hacia atrás desde la fila pulsada (`hasta`) y se para en la fila de botones
+    anterior: en una tarjeta con varias personas, lo que hay más arriba es de otra. Solo
+    toca la marca exacta en negrita que pinta `card.nombre_visible`, y el nombre entra
+    escapado y recortado por la misma función."""
+    nombre = (person or {}).get("full_name")
+    if not isinstance(nombre, str) or not nombre.strip():
+        return
+    marca = f"*{card.SIN_NOMBRE}*"
+    for i in range(min(hasta, len(blocks)) - 1, -1, -1):
+        block = blocks[i]
+        if _es_acciones(block) or str(block.get("block_id") or "").startswith(card.BLOQUE_HECHO):
+            return
+        texto = block.get("text")
+        cuerpo = texto.get("text") if isinstance(texto, dict) else None
+        if isinstance(cuerpo, str) and marca in cuerpo:
+            nuevo = cuerpo.replace(marca, f"*{card.nombre_visible(nombre)}*", 1)
+            blocks[i] = {**block, "text": {**texto, "text": nuevo}}
+            return
+
+
+def _repaint(
+    channel: str,
+    message: dict | None,
+    note_text: str,
+    block_id: object = None,
+    person: dict | None = None,
+) -> None:
     """Reconstruye la tarjeta a partir de los bloques que Slack ya tenía,
     quita los botones y añade la nota. Si Slack no mandó `message` (no
     debería pasar en un `block_actions` de verdad, pero nunca se confía en la
-    entrada), no hay nada que repintar."""
+    entrada), no hay nada que repintar.
+
+    No depende de la forma de la tarjeta: vale igual para la de research, la alerta de
+    señal, la presentación, la mención o el miembro nuevo, tengan la prioridad que tengan.
+    Lo único que mira es dónde están las filas de botones.
+
+    Una tarjeta con varias personas (la alerta de un hilo) lleva una fila por persona.
+    Ahí solo se cambia por la nota la fila pulsada (`block_id` es el que Slack manda con
+    el clic), en su sitio, y las demás siguen con sus botones; la marca de prioridad no
+    se quita hasta que no queda ninguna persona por atender. Si no se reconoce la fila
+    -- tarjetas antiguas, o una entrada rara -- se hace lo de siempre: fuera todos los
+    botones y la nota al final."""
     if message is None:
         return
-    blocks = [b for b in (message.get("blocks") or []) if b.get("type") != "actions"]
-    _quitar_prioridad(blocks)
-    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note_text}]})
+    blocks = [b for b in (message.get("blocks") or []) if isinstance(b, dict)]
+    nota: dict = {"type": "context", "elements": [{"type": "mrkdwn", "text": note_text}]}
+
+    pulsada = None
+    if isinstance(block_id, str) and block_id.startswith(card.BLOQUE_PERSONA):
+        pulsada = next(
+            (i for i, b in enumerate(blocks) if _es_acciones(b) and b.get("block_id") == block_id),
+            None,
+        )
+    # ¿Es una tarjeta de varias personas? Lo es si hay otra fila de persona, con sus
+    # botones o ya cambiada por su nota.
+    varias = pulsada is not None and any(
+        i != pulsada
+        and str(b.get("block_id") or "").startswith((card.BLOQUE_PERSONA, card.BLOQUE_HECHO))
+        for i, b in enumerate(blocks)
+    )
+    if varias:
+        _poner_nombre(blocks, pulsada, person)
+        nota["block_id"] = card.BLOQUE_HECHO + block_id[len(card.BLOQUE_PERSONA) :]
+        blocks[pulsada] = nota
+        if not any(_con_botones_de_estado(b) for b in blocks):
+            _quitar_prioridad(blocks)
+    else:
+        _poner_nombre(blocks, len(blocks) if pulsada is None else pulsada, person)
+        blocks = [b for b in blocks if not _es_acciones(b)]
+        _quitar_prioridad(blocks)
+        blocks.append(nota)
     try:
         slack_writer.update_card(channel, message.get("ts"), blocks, note_text)
     except Exception as exc:  # noqa: BLE001 - el estado ya cambió, no se pierde por el repintado
@@ -562,7 +641,14 @@ def _handle(payload: dict, settings: Settings) -> None:
     logger.info("acciones: %s sobre %s", action_id, prospect_id)
 
     note_text = f"{note} · by {_mention(user)}"
-    _repaint(channel, payload.get("message"), note_text)
+    message = payload.get("message")
+    _repaint(
+        channel,
+        message if isinstance(message, dict) else None,
+        note_text,
+        block_id=action.get("block_id"),
+        person=person,
+    )
 
 
 @app.post("/slack/acciones")

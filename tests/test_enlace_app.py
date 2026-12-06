@@ -278,7 +278,8 @@ def test_the_mention_alert_links_both(conn, workspace, publicados):
     _mensaje("hey <@UANTHONY> got a minute?", "C0GENERAL", ts)
     assert eventos.publicar_pendientes(lector) == 1
     web = lector.permalink("C0GENERAL", ts)
-    pie = publicados[0][-1]["elements"][0]["text"]
+    (contexto,) = [b for b in publicados[0] if b["type"] == "context"]
+    pie = contexto["elements"][0]["text"]
     assert pie == (
         f"They tagged you · <{web}|Open in Slack> · "
         f"<slack://channel?team={TEAM}&id=C0GENERAL&message={ts}|Open in app> to reply"

@@ -96,9 +96,30 @@ def test_without_a_dossier_it_says_the_research_is_on_its_way():
     assert "fit" not in context["elements"][0]["text"]
 
 
-def test_a_sender_who_is_not_a_prospect_yet_shows_the_slack_id():
-    blocks = alerta_card.build(SENAL, None, None, PERMALINK)
-    assert "*U1*" in blocks[0]["text"]["text"]
+def test_a_sender_without_a_name_is_a_club_member_never_a_slack_id():
+    """AG vio `U06L2CT1924` donde va el nombre. Sin nombre se dice "A club member"."""
+    sin_nombre = {**PERSON, "full_name": None, "company_name": None}
+    for person in (None, sin_nombre):
+        blocks = alerta_card.build(SENAL, person, None, PERMALINK)
+        assert blocks[0]["text"]["text"].splitlines()[1] == "*A club member*"
+        assert "U1" not in text_of(blocks)
+    assert alerta_card.summary(SENAL, None) == "They asked: hiring · A club member"
+    assert alerta_card.summary(SENAL, sin_nombre) == "They asked: hiring · A club member"
+
+
+def test_the_alert_carries_the_shared_button_row(monkeypatch):
+    """La misma fila que arma `card.botones_persona`, no una propia que se separe."""
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
+    blocks = alerta_card.build(SENAL, PERSON, None, PERMALINK)
+    (fila,) = [b for b in blocks if b["type"] == "actions"]
+    assert fila == card.bloque_botones(PERSON["id"], PERMALINK)
+    assert [e["text"]["text"] for e in fila["elements"]] == [
+        "Contacted",
+        "Discard",
+        "Open in panel",
+        "View original message",
+    ]
+    assert fila["block_id"] == f"persona:{PERSON['id']}"
 
 
 def test_the_buttons_reuse_the_research_card_actions(monkeypatch):
@@ -210,6 +231,18 @@ def test_a_fully_hostile_alert_card_never_leaks_syntax_or_breaks_a_limit(monkeyp
 POST = "Anyone recommend a closer agency? We're scaling outbound next quarter."
 
 
+def gente(user, nombre=None):
+    """Una fila de `prospects` para `user`: quien publica ya se aseguró de que exista."""
+    numero = int(user[1:]) + 2
+    return {
+        "id": f"{numero:08d}-0000-0000-0000-000000000000",
+        "full_name": nombre or f"Name {user}",
+        "company_name": None,
+        "slack_user_id": user,
+        "state": "nuevo",
+    }
+
+
 def entrada(user, cita, person=None, permalink=None, tipo="ventas"):
     return {
         "senal": {"slack_user_id": user, "tipo": tipo, "cita": cita},
@@ -223,7 +256,7 @@ def test_a_thread_alert_shows_the_original_post_and_each_person():
         POST,
         [
             entrada("U1", "we need the same", PERSON, PERMALINK),
-            entrada("U2", "we're looking for this too", None, PERMALINK + "2"),
+            entrada("U2", "we're looking for this too", gente("U2"), PERMALINK + "2"),
         ],
     )
     header = blocks[0]["text"]["text"]
@@ -233,18 +266,44 @@ def test_a_thread_alert_shows_the_original_post_and_each_person():
     assert contexto.startswith("*In a thread:*\n")
     assert card.quote(POST) in contexto
     texto = text_of(blocks)
-    assert "*Ada Ruiz* — Acme" in texto and "*U2*" in texto
+    assert "*Ada Ruiz* — Acme" in texto and "*Name U2*" in texto
     assert card.quote("we need the same") in texto
     assert card.quote("we're looking for this too") in texto
-    assert texto.index("Ada Ruiz") < texto.index("*U2*")
-    # Un enlace a la respuesta de cada uno, y ningún botón que repinte la tarjeta.
-    acciones = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
-    assert [e["url"] for e in acciones if e["action_id"] == "ver_original"] == [
-        PERMALINK,
-        PERMALINK + "2",
+    assert texto.index("Ada Ruiz") < texto.index("*Name U2*")
+    # Cada persona lleva la fila de todos los avisos, con el enlace a SU respuesta y su
+    # id en el `block_id`: es lo que deja al receptor cambiar solo la fila pulsada.
+    filas = [b for b in blocks if b["type"] == "actions"]
+    assert filas == [
+        card.bloque_botones(PERSON["id"], PERMALINK),
+        card.bloque_botones(gente("U2")["id"], PERMALINK + "2"),
     ]
-    assert {e["text"]["text"] for e in acciones} <= {"View reply", "Open in panel"}
-    assert all(e["action_id"] not in ("contactado", "descartar") for e in acciones)
+    for fila in filas:
+        assert [e["text"]["text"] for e in fila["elements"]] == [
+            "Contacted",
+            "Discard",
+            "View original message",
+        ]
+    assert len({fila["block_id"] for fila in filas}) == 2
+
+
+def test_a_full_thread_alert_stays_inside_slacks_limits(monkeypatch):
+    """Cinco personas con sus cuatro botones: lejos de los 50 bloques por mensaje, de
+    los 25 elementos por fila y de los 2000 caracteres de un `value`."""
+    monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
+    monkeypatch.setattr(
+        alerta_card.enlace_app, "de_mensaje", lambda enlace: "slack://channel?team=T1&id=C1"
+    )
+    entradas = [
+        entrada(f"U{i}", f"we need {i}", gente(f"U{i}"), f"{PERMALINK}{i}") for i in range(8)
+    ]
+    blocks = alerta_card.build_hilo(POST, entradas)
+    assert len(blocks) <= 50
+    filas = [b for b in blocks if b["type"] == "actions"]
+    assert len(filas) == alerta_card.MAX_PERSONAS_HILO
+    for fila in filas:
+        assert len(fila["elements"]) == 4
+        assert len(fila["block_id"]) <= 255
+        assert all(len(e.get("value", "")) <= 2000 for e in fila["elements"])
 
 
 def test_the_original_post_is_truncated_with_an_ellipsis():
@@ -261,36 +320,44 @@ def test_without_the_original_post_the_card_says_so():
 
 
 def test_a_thread_alert_shows_at_most_five_people():
-    entradas = [entrada(f"U{i}", f"we need {i}") for i in range(8)]
+    entradas = [entrada(f"U{i}", f"we need {i}", gente(f"U{i}")) for i in range(8)]
     texto = text_of(alerta_card.build_hilo(POST, entradas))
-    assert [f"*U{i}*" in texto for i in range(8)] == [True] * 5 + [False] * 3
+    assert [f"*Name U{i}*" in texto for i in range(8)] == [True] * 5 + [False] * 3
 
 
 def test_a_different_need_inside_the_thread_is_labelled():
     blocks = alerta_card.build_hilo(
         POST,
         [
-            entrada("U1", "we need closers"),
-            entrada("U2", "we need a bookkeeper", tipo="contabilidad"),
+            entrada("U1", "we need closers", gente("U1")),
+            entrada("U2", "we need a bookkeeper", gente("U2"), tipo="contabilidad"),
         ],
     )
     texto = text_of(blocks)
-    assert "*U2* · accounting" in texto and "*U1* ·" not in texto
+    assert "*Name U2* · accounting" in texto and "*Name U1* ·" not in texto
 
 
-def test_the_open_in_panel_button_only_for_known_people(monkeypatch):
+def test_without_a_prospect_row_a_thread_entry_has_no_person_buttons(monkeypatch):
+    """No debería pasar (quien publica asegura la ficha), pero si pasa no se pinta un
+    botón que no tendría a quién aplicarse, ni el código de usuario por nombre."""
     monkeypatch.setenv("PANEL_URL", "https://panel.example.com")
     blocks = alerta_card.build_hilo(
         POST, [entrada("U1", "we need it", PERSON), entrada("U2", "we need it too")]
     )
     acciones = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
-    assert [e["url"] for e in acciones] == [f"https://panel.example.com/personas/{PERSON['id']}"]
+    assert [e["url"] for e in acciones if "url" in e] == [
+        f"https://panel.example.com/personas/{PERSON['id']}"
+    ]
+    assert {e["value"] for e in acciones if "value" in e} == {PERSON["id"]}
+    assert "*A club member*" in text_of(blocks) and "U2" not in text_of(blocks)
 
 
 def test_the_thread_summary_names_the_first_person_and_counts_the_rest():
     entradas = [entrada("U1", "a", PERSON), entrada("U2", "b"), entrada("U3", "c")]
     assert alerta_card.summary_hilo(entradas) == "They asked in a thread: sales · Ada Ruiz +2"
-    assert alerta_card.summary_hilo(entradas[1:2]) == "They asked in a thread: sales · U2"
+    assert (
+        alerta_card.summary_hilo(entradas[1:2]) == "They asked in a thread: sales · A club member"
+    )
     assert "<!channel>" not in alerta_card.summary_hilo([entrada("<!channel>", "x")])
 
 
