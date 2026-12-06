@@ -3,8 +3,8 @@
 import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
-  type Asistente, type Campo, type Nota, type Tipo, TIPO_LABELS, TOP, buscable, coincide, enRanking,
-  estadoResearch, fragmento, terminosDe,
+  type Asistente, type Campo, type Dm, type Dms, type Nota, type Tipo, TIPO_LABELS, TOP, buscable,
+  coincide, deboRespuesta, dmDetalle, dmLinea, enRanking, estadoResearch, fragmento, terminosDe,
   SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, tamanoCorto, tamanoFuente, textos,
   vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
@@ -12,20 +12,25 @@ import { empresaVisible, estadoLabel, hace } from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
 
-type Filtro = "top" | "clientes" | "conocidos" | "todos" | "pendientes" | "hablados" | "aparte";
+type Filtro = "top" | "clientes" | "conocidos" | "todos" | "pendientes" | "hablados" | "aparte"
+  | "debo";
 const FILTROS: [Filtro, string][] = [
   ["top", `Top ${TOP}`], ["clientes", "Clients"], ["conocidos", "Met before"],
   ["todos", "Everyone"], ["pendientes", "Not yet"], ["hablados", "Talked to"],
   ["aparte", "Competitors & club"],
 ];
+// Solo para quien ve la historia de DMs (0048): a quién le debe una respuesta.
+const FILTRO_DEBO: [Filtro, string] = ["debo", "I owe a reply"];
 
 // La lista entera vive en el navegador: son unos cientos de personas y en un evento
 // la cobertura es mala, así que buscar y filtrar no puede depender de la red. Marcar y
 // apuntar se pintan al momento y se confirman después; si el servidor dice que no, se
 // deshace y se enseña el error.
 export function ListaEvento(
-  { listaId, asistentes, notas, fotos }: {
+  { listaId, asistentes, notas, fotos, dms }: {
     listaId: string; asistentes: Asistente[]; notas: Nota[]; fotos: Record<string, string>;
+    // null: quien mira no ve la historia de DMs, y entonces no se pinta nada de ella.
+    dms: Dms | null;
   },
 ) {
   const [busqueda, setBusqueda] = useState("");
@@ -79,6 +84,7 @@ export function ListaEvento(
     if (filtro === "aparte") return a.tipo === "competidor" || a.tipo === "club";
     if (filtro === "pendientes") return puesto != null && !hablado(a);
     if (filtro === "hablados") return hablado(a);
+    if (filtro === "debo") return deboRespuesta(dms?.[a.slack_user_id]);
     return true;
   });
   const totalHablados = asistentes.filter(hablado).length;
@@ -140,7 +146,7 @@ export function ListaEvento(
         autoComplete="off" autoCorrect="off" spellCheck={false} aria-label="Search people"
       />
       <div className="filters scroll">
-        {FILTROS.map(([valor, texto]) => (
+        {(dms ? [...FILTROS, FILTRO_DEBO] : FILTROS).map(([valor, texto]) => (
           <button key={valor} type="button"
             className={!terminos.length && filtro === valor ? "on" : ""}
             onClick={() => { setFiltro(valor); setBusqueda(""); }}>
@@ -161,6 +167,7 @@ export function ListaEvento(
             acierto={terminos.length ? fragmento(texto, terminos) : null}
             key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
             foto={fotos[a.slack_user_id] ?? null}
+            verDms={dms != null} dm={dms?.[a.slack_user_id] ?? null}
             notas={notasDe.get(a.slack_user_id) ?? []}
             abierto={abierto === a.slack_user_id}
             alAbrir={() => setAbierto(abierto === a.slack_user_id ? null : a.slack_user_id)}
@@ -194,10 +201,12 @@ function Foto({ url, nombre, grande }: { url: string | null; nombre: string | nu
 }
 
 function Persona({
-  a, puesto, hablado, foto, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo, alApuntar,
+  a, puesto, hablado, foto, verDms, dm, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo,
+  alApuntar,
 }: {
   acierto: Campo | null;
   a: Asistente; puesto: number | null; hablado: boolean; foto: string | null; notas: Nota[];
+  verDms: boolean; dm: Dm | null;
   abierto: boolean;
   alAbrir: () => void; alMarcar: (valor: boolean) => void;
   alCambiarTipo: (tipo: Tipo) => void;
@@ -258,6 +267,9 @@ function Persona({
           </span>
         )}
         {a.tipo === "prospecto" && razones.map((r) => <span key={r} className="razon">{r}</span>)}
+        {dm && !abierto && (
+          <span className={`dm${deboRespuesta(dm) ? " debo" : ""}`}>{dmLinea(dm)}</span>
+        )}
         {a.estado === "descartado" && <span className="muted">Discarded in the panel</span>}
         {notas.length > 0 && !abierto && (
           <span className="muted">📝 {notas[notas.length - 1].texto}</span>
@@ -305,6 +317,12 @@ function Persona({
             <blockquote>
               “{a.senal_cita}” <span className="muted">— in the club, {hace(a.senal_at)}</span>
             </blockquote>
+          )}
+          {verDms && (
+            <p className={dm ? `dm${deboRespuesta(dm) ? " debo" : ""}` : "muted"}>
+              {dm ? dmDetalle(dm) : "No recent DMs with them."}
+              <span className="muted"> Private: not shown to the rest of the team here.</span>
+            </p>
           )}
           {a.resumen && <p>{a.resumen}</p>}
           {a.tipo === "prospecto" && (

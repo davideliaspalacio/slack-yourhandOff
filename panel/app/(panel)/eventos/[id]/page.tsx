@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { acceso } from "@/lib/acceso";
-import { type Asistente, type Nota, fotoSegura } from "@/lib/evento";
+import { type Asistente, type Nota, dmsPorPersona, fotoSegura } from "@/lib/evento";
 import { canalLabel, hace } from "@/lib/format";
 import { SinAcceso } from "../../SinAcceso";
 import { ListaEvento } from "./ListaEvento";
@@ -32,6 +32,15 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
     const segura = fotoSegura(f.foto_url);
     if (segura) fotos[f.slack_user_id] = segura;
   }
+  // La historia de DMs con cada persona (0048), de una vez para toda la lista. La base
+  // decide quién la ve (`panel_ve_dms`); a los demás, o si la migración aún no está,
+  // les llega vacío y la lista se pinta sin esa parte.
+  const [{ data: veDms }, { data: dmsData, error: dmsError }] = await Promise.all([
+    supabase.rpc("panel_ve_dms"),
+    supabase.rpc("panel_lista_dms", { p_lista: id }),
+  ]);
+  // Si la lectura falla no se pinta nada: mejor callar que decir "no hay DMs" de todos.
+  const dms = veDms === true && !dmsError ? dmsPorPersona(dmsData) : null;
   const { data: canal } = await supabase.from("canales")
     .select("nombre").eq("channel_id", lista.slack_channel_id).maybeSingle();
 
@@ -53,6 +62,7 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
         asistentes={(filas ?? []) as unknown as Asistente[]}
         notas={(notas ?? []) as unknown as Nota[]}
         fotos={fotos}
+        dms={dms}
       />
     </>
   );

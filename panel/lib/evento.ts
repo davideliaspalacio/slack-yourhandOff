@@ -1,3 +1,5 @@
+import { fecha, fechaDesdeTs, hace } from "@/lib/format";
+
 // Lo que la lista de un evento dice de cada persona. La puntuación la calcula la vista
 // `lista_asistentes_vista` (migración 0042); aquí solo se explica con palabras.
 
@@ -278,4 +280,49 @@ export function fragmento(b: Buscable, terminos: string[]): Campo | null {
     };
   }
   return null;
+}
+
+// La historia de mensajes directos con cada persona (0048). Solo el rastro: cuándo fue
+// el último mensaje y quién lo escribió, nunca el texto. La base solo la entrega a los
+// correos de `dm_historial_emails`; para el resto llega `null` y no se pinta nada.
+export type Dm = { ultimo_ts: string; ultimo_de: "dueno" | "otro"; respondido: boolean };
+export type Dms = Record<string, Dm>;
+
+export function dmsPorPersona(filas: unknown): Dms {
+  const salida: Dms = {};
+  for (const f of (Array.isArray(filas) ? filas : []) as Record<string, unknown>[]) {
+    if (!f || typeof f.slack_user_id !== "string" || typeof f.ultimo_ts !== "string") continue;
+    if (f.ultimo_de !== "dueno" && f.ultimo_de !== "otro") continue;
+    salida[f.slack_user_id] = {
+      ultimo_ts: f.ultimo_ts, ultimo_de: f.ultimo_de, respondido: f.respondido === true,
+    };
+  }
+  return salida;
+}
+
+// 'otro' escribió último: la respuesta la debe quien mira, salvo que ya reaccionara con
+// un emoji, que cuenta como contestado igual que en el resumen de seguimiento.
+export const deboRespuesta = (dm: Dm | null | undefined) =>
+  dm?.ultimo_de === "otro" && !dm.respondido;
+
+// La línea de la tarjeta: "DM: you wrote 3 days ago · they owe you a reply".
+export function dmLinea(dm: Dm): string {
+  const iso = fechaDesdeTs(dm.ultimo_ts);
+  const cuando = iso ? hace(iso) : "last";
+  if (dm.ultimo_de === "otro") {
+    return `DM: they wrote ${cuando} · ${dm.respondido ? "you reacted" : "you owe a reply"}`;
+  }
+  return `DM: you wrote ${cuando} · ${dm.respondido ? "they reacted" : "they owe you a reply"}`;
+}
+
+// Lo mismo, entero, para el detalle.
+export function dmDetalle(dm: Dm): string {
+  const iso = fechaDesdeTs(dm.ultimo_ts);
+  const cuando = iso ? `${hace(iso)} (${fecha(iso)})` : "at an unknown time";
+  if (dm.ultimo_de === "otro") {
+    return `You've DMed. They wrote last, ${cuando}: ${
+      dm.respondido ? "you reacted with an emoji." : "you owe them a reply."}`;
+  }
+  return `You've DMed. You wrote last, ${cuando}: ${
+    dm.respondido ? "they reacted with an emoji." : "they owe you a reply."}`;
 }

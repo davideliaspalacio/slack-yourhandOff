@@ -131,6 +131,9 @@ details > summary { cursor: pointer; }
 .evento .tamano { font-weight: 600; }
 /* Por qué salió en la búsqueda, cuando la palabra no está en lo que la tarjeta enseña. */
 .evento .acierto { font-size: 14px; overflow-wrap: anywhere; }
+/* La historia de DMs (0048): en rojo solo cuando la respuesta la debe quien mira. */
+.evento .dm { color: var(--muted); }
+.evento .dm.debo { color: var(--alta); font-weight: 600; }
 /* Las vacantes: un botón grande por publicación, visible sin abrir la tarjeta. */
 .evento .vacantes { display: grid; gap: 8px; padding: 0 16px 14px; }
 .evento a.vacante { display: grid; gap: 2px; padding: 12px 14px; min-height: 48px; border-radius: 10px;
