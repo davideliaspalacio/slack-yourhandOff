@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { acceso } from "@/lib/acceso";
-import { type Asistente, type Nota, dmsPorPersona, fotoSegura } from "@/lib/evento";
+import {
+  type Asistente, type Nota, dmsPorPersona, fotoSegura, publicacionesPorPersona,
+} from "@/lib/evento";
 import { canalLabel, hace } from "@/lib/format";
 import { SinAcceso } from "../../SinAcceso";
 import { ListaEvento } from "./ListaEvento";
@@ -41,6 +43,26 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
   ]);
   // Si la lectura falla no se pinta nada: mejor callar que decir "no hay DMs" de todos.
   const dms = veDms === true && !dmsError ? dmsPorPersona(dmsData) : null;
+  // Lo que cada uno escribió en el club (0047): ya recortado a su presentación y sus
+  // tres últimos mensajes. La API entrega como mucho mil filas por llamada, así que se
+  // pide por páginas: con una lista grande no se queda nadie sin lo suyo. Si falla, la
+  // lista sale sin esa parte.
+  const PAGINA = 1000;
+  let posts: unknown[] | null = [];
+  for (let desde = 0; posts && desde < 10 * PAGINA; desde += PAGINA) {
+    const { data, error: errorPosts } = await supabase
+      .rpc("panel_lista_publicaciones", { p_lista: id }).range(desde, desde + PAGINA - 1);
+    if (errorPosts || !Array.isArray(data)) { posts = null; break; }
+    posts.push(...data);
+    if (data.length < PAGINA) break;
+  }
+  // El código del workspace y el interruptor del enlace "Open in app" (0041).
+  const { data: ajustes } = await supabase.from("config")
+    .select("key, value").in("key", ["founders_club_team_id", "enlace_app_activo"]);
+  const ajuste = new Map((ajustes ?? []).map((c) => [c.key as string, c.value as unknown]));
+  const equipo = ajuste.get("founders_club_team_id");
+  const teamId = ajuste.get("enlace_app_activo") !== false && typeof equipo === "string"
+    ? equipo : null;
   const { data: canal } = await supabase.from("canales")
     .select("nombre").eq("channel_id", lista.slack_channel_id).maybeSingle();
 
@@ -63,6 +85,8 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
         notas={(notas ?? []) as unknown as Nota[]}
         fotos={fotos}
         dms={dms}
+        publicaciones={posts && publicacionesPorPersona(posts)}
+        teamId={teamId}
       />
     </>
   );

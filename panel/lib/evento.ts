@@ -326,3 +326,55 @@ export function dmDetalle(dm: Dm): string {
   return `You've DMed. You wrote last, ${cuando}: ${
     dm.respondido ? "they reacted with an emoji." : "they owe you a reply."}`;
 }
+
+// Lo que la persona escribió en el club (0047, `panel_lista_publicaciones`): su
+// presentación y sus últimos mensajes. Es texto de un tercero: se pinta como texto y
+// nada más, nunca como HTML ni como enlace.
+export type Publicacion = {
+  channel_id: string; canal: string | null; ts: string; thread_ts: string | null;
+  texto: string; es_intro: boolean;
+};
+
+// Slack guarda `&`, `<` y `>` escapados. Se deshace solo eso, para leerlo y buscarlo
+// como se escribió; `&amp;` va el último para que `&amp;lt;` no acabe siendo `<`.
+// Antes se quita el marcado propio de Slack, que en el teléfono solo estorba y ensucia la
+// búsqueda: `<https://x.com|x.com>` queda en su etiqueta, una mención en "@someone".
+// Sigue siendo texto plano: nada se convierte en enlace.
+const sinEscapes = (texto: string) =>
+  texto
+    .replace(/<@[A-Z0-9]+(?:\|([^>]*))?>/g, (_, n) => (n ? `@${n}` : "@someone"))
+    .replace(/<#[A-Z0-9]+(?:\|([^>]*))?>/g, (_, n) => (n ? `#${n}` : "#channel"))
+    .replace(/<!(?:subteam\^[A-Z0-9]+\|)?@?([a-z]+)[^>]*>/g, "@$1")
+    .replace(/<((?:https?|mailto):[^|>]+)\|([^>]+)>/g, "$2")
+    .replace(/<((?:https?|mailto):[^>]+)>/g, "$1")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+// Las filas de la función, por persona y en el orden en que llegan (la presentación
+// primero). Lo que no tenga la forma esperada se salta: mejor nada que algo roto.
+export function publicacionesPorPersona(filas: unknown): Record<string, Publicacion[]> {
+  const salida: Record<string, Publicacion[]> = {};
+  for (const f of (Array.isArray(filas) ? filas : []) as Record<string, unknown>[]) {
+    if (!f || typeof f.slack_user_id !== "string" || typeof f.channel_id !== "string"
+      || typeof f.ts !== "string" || typeof f.texto !== "string") continue;
+    const texto = sinEscapes(f.texto).trim();
+    if (!texto) continue;
+    (salida[f.slack_user_id] ??= []).push({
+      channel_id: f.channel_id, canal: typeof f.canal === "string" ? f.canal : null,
+      ts: f.ts, thread_ts: typeof f.thread_ts === "string" ? f.thread_ts : null,
+      texto, es_intro: f.es_intro === true,
+    });
+  }
+  return salida;
+}
+
+// El enlace que abre el mensaje dentro de la app de Slack: el mismo formato que llevan
+// los avisos (`delivery/enlace_app.py`, 0041), con las mismas comprobaciones. Sin el
+// código del workspace no hay enlace. Si la app ignora `message`, abre igual el canal.
+export function enlaceMensaje(teamId: string | null | undefined, p: Publicacion): string | null {
+  const ts = /^\d{1,12}\.\d{6}$/;
+  if (!teamId || !/^[TE][A-Z0-9]{2,20}$/.test(teamId)) return null;
+  if (!/^[CDG][A-Z0-9]{2,20}$/.test(p.channel_id) || !ts.test(p.ts)) return null;
+  const hilo = p.thread_ts && p.thread_ts !== p.ts && ts.test(p.thread_ts)
+    ? `&thread_ts=${p.thread_ts}` : "";
+  return `slack://channel?team=${teamId}&id=${p.channel_id}&message=${p.ts}${hilo}`;
+}

@@ -153,6 +153,12 @@ details > summary { cursor: pointer; }
                               overflow-wrap: anywhere; }
 .evento .enlaces { display: flex; gap: 16px; flex-wrap: wrap; }
 .evento .notas { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+/* Lo que escribió en el club (0047): texto ajeno, tal cual y sin desbordar la tarjeta. */
+.evento .publicaciones { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.evento .publicaciones li { display: grid; gap: 2px; padding-left: 12px;
+                            border-left: 3px solid var(--line); font-size: 14px; }
+.evento .publicaciones .texto { font-size: 15px; overflow-wrap: anywhere; }
+.evento .publicaciones .texto.entero { white-space: pre-wrap; }
 .evento textarea { width: 100%; font: inherit; font-size: 16px; padding: 10px 12px; }
 @media (max-width: 700px) {
   .filters.scroll button { flex: none; white-space: nowrap; padding: 8px 14px; }

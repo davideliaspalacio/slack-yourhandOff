@@ -3,12 +3,14 @@
 import Link from "next/link";
 import { useMemo, useState, useTransition } from "react";
 import {
-  type Asistente, type Campo, type Dm, type Dms, type Nota, type Tipo, TIPO_LABELS, TOP, buscable,
+  type Asistente, type Campo, type Dm, type Dms, type Nota, type Publicacion, type Tipo, TIPO_LABELS, TOP, buscable,
   coincide, deboRespuesta, dmDetalle, dmLinea, enRanking, estadoResearch, fragmento, terminosDe,
-  SIN_FOTO, enlacesVacantes, motivos, nivelPuntos, tamanoCorto, tamanoFuente, textos,
+  SIN_FOTO, enlaceMensaje, enlacesVacantes, motivos, nivelPuntos, tamanoCorto, tamanoFuente, textos,
   vacanteCerrada, vacantesAbiertas, vacantesSinComprobar, yaConocido,
 } from "@/lib/evento";
-import { empresaVisible, estadoLabel, hace } from "@/lib/format";
+import {
+  canalLabel, empresaVisible, estadoLabel, fechaDesdeTs, hace, recortar,
+} from "@/lib/format";
 import { busquedaLinkedin, perfilLinkedin } from "@/lib/linkedin";
 import { agregarNota, marcarHablado, marcarTipo } from "../../acciones";
 
@@ -27,8 +29,10 @@ const FILTRO_DEBO: [Filtro, string] = ["debo", "I owe a reply"];
 // apuntar se pintan al momento y se confirman después; si el servidor dice que no, se
 // deshace y se enseña el error.
 export function ListaEvento(
-  { listaId, asistentes, notas, fotos, dms }: {
+  { listaId, asistentes, notas, fotos, dms, publicaciones, teamId }: {
     listaId: string; asistentes: Asistente[]; notas: Nota[]; fotos: Record<string, string>;
+    // Lo que cada uno escribió en el club, por persona. null: no se pudo leer.
+    publicaciones: Record<string, Publicacion[]> | null; teamId: string | null;
     // null: quien mira no ve la historia de DMs, y entonces no se pinta nada de ella.
     dms: Dms | null;
   },
@@ -68,10 +72,15 @@ export function ListaEvento(
     return marcados.map((a) => ({
       a, puesto: puestos.get(a.slack_user_id) ?? null,
       // Las notas del equipo también se buscan: "follow up", "wants a VA".
-      texto: buscable(a, (notasDe.get(a.slack_user_id) ?? [])
-        .map((n): Campo => ({ etiqueta: "Note", texto: n.texto }))),
+      // Y lo que escribió en el club (0047): "hiring", "fintech", una ciudad.
+      texto: buscable(a, [
+        ...(notasDe.get(a.slack_user_id) ?? [])
+          .map((n): Campo => ({ etiqueta: "Note", texto: n.texto })),
+        ...(publicaciones?.[a.slack_user_id] ?? [])
+          .map((p): Campo => ({ etiqueta: p.es_intro ? "Intro" : "Posted", texto: p.texto })),
+      ]),
     }));
-  }, [asistentes, tipos, notasDe]);
+  }, [asistentes, tipos, notasDe, publicaciones]);
 
   const hablado = (a: Asistente) => hablados[a.slack_user_id] ?? Boolean(a.hablado_at);
   const terminos = terminosDe(busqueda);
@@ -167,6 +176,8 @@ export function ListaEvento(
             acierto={terminos.length ? fragmento(texto, terminos) : null}
             key={a.slack_user_id} a={a} puesto={puesto} hablado={hablado(a)}
             foto={fotos[a.slack_user_id] ?? null}
+            publicaciones={publicaciones && (publicaciones[a.slack_user_id] ?? [])}
+            teamId={teamId}
             verDms={dms != null} dm={dms?.[a.slack_user_id] ?? null}
             notas={notasDe.get(a.slack_user_id) ?? []}
             abierto={abierto === a.slack_user_id}
@@ -200,13 +211,46 @@ function Foto({ url, nombre, grande }: { url: string | null; nombre: string | nu
   );
 }
 
+// Un mensaje del club. Lo escribió un tercero: va como texto, sin HTML y sin convertir
+// nada en enlace. Recortado para que quepa en el teléfono; entero a un toque.
+const LARGO_PUBLICACION = 220;
+function Mensaje({ p, teamId }: { p: Publicacion; teamId: string | null }) {
+  const [entero, setEntero] = useState(false);
+  const largo = p.texto.replace(/\s+/g, " ").trim().length > LARGO_PUBLICACION;
+  const enlace = enlaceMensaje(teamId, p);
+  const respuesta = p.thread_ts != null && p.thread_ts !== p.ts;
+  return (
+    <li>
+      <span className="muted">
+        {p.es_intro ? "Intro · " : respuesta ? "Reply · " : ""}
+        {canalLabel(p.channel_id, p.canal)} · {hace(fechaDesdeTs(p.ts))}
+      </span>
+      <span className={entero || !largo ? "texto entero" : "texto"}>
+        {entero || !largo ? p.texto : recortar(p.texto, LARGO_PUBLICACION)}
+      </span>
+      {(largo || enlace) && (
+        <span className="enlaces">
+          {largo && (
+            <button type="button" className="link" aria-expanded={entero}
+              onClick={() => setEntero(!entero)}>
+              {entero ? "Show less" : "Show more"}
+            </button>
+          )}
+          {enlace && <a href={enlace}>Open in Slack app</a>}
+        </span>
+      )}
+    </li>
+  );
+}
+
 function Persona({
-  a, puesto, hablado, foto, verDms, dm, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo,
+  a, puesto, hablado, foto, verDms, dm, publicaciones, teamId, notas, abierto, acierto, alAbrir, alMarcar, alCambiarTipo,
   alApuntar,
 }: {
   acierto: Campo | null;
   a: Asistente; puesto: number | null; hablado: boolean; foto: string | null; notas: Nota[];
   verDms: boolean; dm: Dm | null;
+  publicaciones: Publicacion[] | null; teamId: string | null;
   abierto: boolean;
   alAbrir: () => void; alMarcar: (valor: boolean) => void;
   alCambiarTipo: (tipo: Tipo) => void;
@@ -350,6 +394,19 @@ function Persona({
             )}
             {a.prospect_id && <Link href={`/personas/${a.prospect_id}`}>Full dossier</Link>}
           </p>
+
+          {publicaciones && (
+            publicaciones.length > 0 ? (
+              <>
+                <p className="muted">What they&apos;ve posted</p>
+                <ul className="publicaciones">
+                  {publicaciones.map((p) => (
+                    <Mensaje key={`${p.channel_id}${p.ts}`} p={p} teamId={teamId} />
+                  ))}
+                </ul>
+              </>
+            ) : <p className="muted">No posts read yet.</p>
+          )}
 
           {notas.length > 0 && (
             <ul className="notas">
