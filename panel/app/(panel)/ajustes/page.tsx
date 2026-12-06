@@ -85,6 +85,10 @@ const EDITABLES_PRIORIDAD: Record<string, string> = {
     "Maximum lines per priority level in the daily brief (the rest is counted, not listed)",
   resumen_prioridad_dias:
     "Days a card or a \"they asked\" nobody has marked stays in the daily brief",
+  // El resumen de cada noche de las listas de evento (0049_resumen_evento.sql, política
+  // panel_ajusta_resumen_evento).
+  resumen_evento_hora:
+    "Hour of the evening (0–23) from which the event recap is posted, in the same time zone as the SMS hours",
 };
 
 // Los dos interruptores de 0039: la clave y el texto. Los dos valen true salvo que la
@@ -99,6 +103,11 @@ const INTERRUPTORES_PRIORIDAD: [string, string][] = [
     "Daily brief. One message a day with everything still open, most urgent first. It " +
     "includes the follow-ups, so it replaces the separate daily follow-up summary: turn " +
     "it off and that summary comes back instead. Either way it is one summary a day."],
+  // 0049: delivery/resumen_evento.py.
+  ["resumen_evento_activo",
+    "Event recap. During an event, one message each evening per event list (Events): " +
+    "who you talked to that day, what you noted, and who is left from your Top 20. " +
+    "It only goes out on days someone was marked as talked to or a note was saved."],
 ];
 
 // Una tarjeta por persona y el reporte semanal de empresas contratando

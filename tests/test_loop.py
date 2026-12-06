@@ -114,6 +114,13 @@ def wiring(monkeypatch):
         "publicar",
         lambda: calls.__setitem__("reportes", calls["reportes"] + 1) or 0,
     )
+    # El resumen de cada noche de las listas de evento (0049), también en esa pasada.
+    calls["resumenes_evento"] = 0
+    monkeypatch.setattr(
+        loop.resumen_evento,
+        "publicar",
+        lambda: calls.__setitem__("resumenes_evento", calls["resumenes_evento"] + 1) or 0,
+    )
     monkeypatch.setattr(loop.ops_alerts, "alert", lambda kind, msg: calls["alerts"].append(kind))
     # El latido no escribe en la base desde estos tests: se anota lo que se habría escrito.
     monkeypatch.setattr(loop.estado_lector, "registrar_ok", lambda *a: calls["ok"].append(a))
@@ -617,6 +624,22 @@ def test_a_failing_weekly_report_does_not_stop_the_loop(wiring, monkeypatch):
         raise RuntimeError("ledger caído")
 
     monkeypatch.setattr(loop.reporte_contratando, "publicar", boom)
+    assert run(FakeClock(), max_cycles=2) == 2
+    assert wiring["alerts"] == []
+
+
+def test_the_event_recap_is_checked_with_the_daily_brief(wiring):
+    """0049: se mira en la misma pasada que el resumen del día (él decide si es su hora
+    y si hubo movimiento en alguna lista)."""
+    run(FakeClock(), max_cycles=1)
+    assert wiring["resumenes_evento"] == 1
+
+
+def test_a_failing_event_recap_does_not_stop_the_loop(wiring, monkeypatch):
+    def boom():
+        raise RuntimeError("ledger caído")
+
+    monkeypatch.setattr(loop.resumen_evento, "publicar", boom)
     assert run(FakeClock(), max_cycles=2) == 2
     assert wiring["alerts"] == []
 

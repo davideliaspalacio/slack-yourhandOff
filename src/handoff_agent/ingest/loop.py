@@ -35,6 +35,7 @@ from ..delivery import (
     enlace_app,
     novedades,
     reporte_contratando,
+    resumen_evento,
     resumen_prioridad,
     seguimiento,
 )
@@ -325,6 +326,20 @@ def _listas_evento(reader) -> None:
         logger.exception("listas de evento: la comprobación de vacantes falló; se reintenta")
 
 
+def _resumen_evento() -> None:
+    """El resumen de cada noche de las listas de evento (0049): con quién se habló hoy,
+    qué se apuntó y quién queda del Top 20. `publicar` solo hace algo a partir de su
+    hora, una vez por lista y día y solo si hubo movimiento, y no lanza. Esta guarda es
+    la segunda línea."""
+    try:
+        mensajes = resumen_evento.publicar()
+    except Exception:
+        logger.exception("resumen de evento fallido; se reintenta en la pasada siguiente")
+        return
+    if mensajes:
+        logger.info("resumen de evento: %d mensaje(s) publicado(s)", mensajes)
+
+
 def _seguimiento(reader=None) -> None:
     """El resumen diario de las conversaciones que se enfrían. `publicar_resumen`
     ya gestiona por dentro los frenos y no lanza; esta guarda es la segunda
@@ -492,6 +507,7 @@ def run_loop(
                 _avisos_seguimiento(reader)
                 _resumen_del_dia(reader)
                 _reporte_contratando()
+                _resumen_evento()
 
             _radar()
             _decisor()

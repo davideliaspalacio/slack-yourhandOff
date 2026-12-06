@@ -33,6 +33,7 @@ TABLES_TO_CLEAN = [
     "seguimiento_canal",
     "eventos_canal",
     "miembros_nuevos",
+    "resumenes_evento",
     "lista_notas",
     "lista_asistentes",
     "listas_evento",

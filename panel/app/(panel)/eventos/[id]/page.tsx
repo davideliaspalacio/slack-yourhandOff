@@ -22,6 +22,8 @@ export default async function Evento(props: PageProps<"/eventos/[id]">) {
     .select("*").eq("lista_id", id)
     .order("puntos", { ascending: false })
     .order("nombre", { ascending: true })
+    // El desempate, igual que en el resumen de la noche: el Top 20 es el mismo en los dos.
+    .order("slack_user_id", { ascending: true })
     .limit(2000);
   const { data: notas } = await supabase.from("lista_notas")
     .select("id, slack_user_id, texto, autor, created_at").eq("lista_id", id)

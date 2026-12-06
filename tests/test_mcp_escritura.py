@@ -525,6 +525,8 @@ def test_adjustable_settings_match_what_the_panel_lets_you_touch(equipo):
         "reporte_contratando_dias",
         "reporte_contratando_max",
     }
+    # Y la hora del resumen de cada noche de las listas de evento (0049), por lo mismo.
+    solo_panel |= {"resumen_evento_hora"}
     assert propios <= del_panel
     assert solo_panel <= del_panel
     assert set(mcp_escritura.UMBRALES) == del_panel - propios - solo_panel

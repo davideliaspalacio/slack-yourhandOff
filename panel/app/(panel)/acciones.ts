@@ -302,7 +302,11 @@ export async function guardarSeguimientoInterruptor(formData: FormData) {
 // formulario y se comprueba contra la lista antes de tocar nada. La política
 // panel_ajusta_prioridad es la que permite estas dos claves, y solo con true o false.
 // Las tres numéricas (hora, tope por nivel y días) pasan por guardarUmbral.
-const INTERRUPTORES_PRIORIDAD = ["prioridad_activa", "resumen_prioridad_activo"];
+// resumen_evento_activo (0049, política panel_ajusta_resumen_evento) va con ellos: es
+// otro resumen, booleano igual; su hora también pasa por guardarUmbral.
+const INTERRUPTORES_PRIORIDAD = [
+  "prioridad_activa", "resumen_prioridad_activo", "resumen_evento_activo",
+];
 
 export async function guardarPrioridadInterruptor(formData: FormData) {
   const key = String(formData.get("key"));
