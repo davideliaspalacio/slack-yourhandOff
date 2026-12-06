@@ -502,6 +502,57 @@ class HubSpot:
                 break
         return empresas[:maximo]
 
+    def contactos_con_deal(self, maximo: int = 1000) -> list[dict]:
+        """Los contactos que tienen algún deal, con su nombre, su empresa y su etapa.
+        Solo lee.
+
+        Para la gente con la que ya se habló y cuya empresa no cruza (0044): el deal
+        cuelga a veces solo del contacto, o la persona no tiene empresa en su dossier.
+        Pagina igual que `empresas_donde`.
+        """
+        contactos: list[dict] = []
+        after: str | None = None
+        while len(contactos) < maximo:
+            cuerpo = self._llamar(
+                "POST",
+                "/crm/v3/objects/contacts/search",
+                json={
+                    "filterGroups": [
+                        {
+                            "filters": [
+                                {
+                                    "propertyName": "num_associated_deals",
+                                    "operator": "GT",
+                                    "value": "0",
+                                }
+                            ]
+                        }
+                    ],
+                    "properties": ["firstname", "lastname", "company", "lifecyclestage"],
+                    "limit": 100,
+                    **({"after": after} if after else {}),
+                },
+            )
+            resultados = (cuerpo or {}).get("results")
+            if not isinstance(resultados, list) or not resultados:
+                break
+            for fila in resultados:
+                props = fila.get("properties") if isinstance(fila, dict) else None
+                if isinstance(props, dict):
+                    nombre = f"{props.get('firstname') or ''} {props.get('lastname') or ''}"
+                    contactos.append(
+                        {
+                            "nombre": " ".join(nombre.split()),
+                            "empresa": str(props.get("company") or "").strip(),
+                            "etapa": str(props.get("lifecyclestage") or "").strip(),
+                        }
+                    )
+            siguiente = ((cuerpo or {}).get("paging") or {}).get("next") or {}
+            after = siguiente.get("after") if isinstance(siguiente, dict) else None
+            if not after:
+                break
+        return contactos[:maximo]
+
     def crear_o_actualizar_empresa(self, dominio: str, propiedades: dict | None = None) -> str:
         """Id de la empresa, creada o actualizada. Nunca crea a ciegas.
 

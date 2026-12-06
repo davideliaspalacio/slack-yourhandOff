@@ -175,7 +175,8 @@ def test_an_expired_credential_propagates(lista, reader):
 
 
 class FakeHubSpot:
-    def __init__(self, clientes=(), con_deal=(), oportunidades=(), error=None):
+    def __init__(self, clientes=(), con_deal=(), oportunidades=(), contactos=(), error=None):
+        self.contactos = list(contactos)
         self.respuestas = {
             ("lifecyclestage", "customer"): list(clientes),
             ("num_associated_deals", "0"): list(con_deal),
@@ -189,6 +190,11 @@ class FakeHubSpot:
         if self.error:
             raise self.error
         return self.respuestas[(propiedad, valor)]
+
+    def contactos_con_deal(self, maximo=1000):
+        if self.error:
+            raise self.error
+        return self.contactos
 
 
 def empresa(nombre, dominio=""):
@@ -236,6 +242,44 @@ def test_a_client_wins_over_a_deal_and_the_rest_is_left_alone(lista, reader):
     lista_evento.cruzar_crm(FakeHubSpot(clientes=[acme], con_deal=[acme], oportunidades=[acme]))
     assert crm_de("UADA")[:2] == ("cliente", "cliente")
     assert crm_de("UBEN") == ("prospecto", None, None)
+
+
+def contacto(nombre, empresa="", etapa="opportunity"):
+    return {"nombre": nombre, "empresa": empresa, "etapa": etapa}
+
+
+def test_a_person_with_a_deal_is_known_even_when_their_company_does_not_match(lista, reader):
+    lista_evento.sincronizar(reader)
+    nombre = asistentes()["UBEN"]["nombre"]
+    hub = FakeHubSpot(contactos=[contacto(nombre.upper(), "The Spa at West Ashley")])
+    assert lista_evento.cruzar_crm(hub) == 1
+    assert crm_de("UBEN") == ("prospecto", "conocido", "The Spa at West Ashley")
+    assert crm_de("UADA") == ("prospecto", None, None)
+
+
+def test_a_customer_contact_makes_the_person_a_client_and_shows_their_name(lista, reader):
+    lista_evento.sincronizar(reader)
+    nombre = asistentes()["UBEN"]["nombre"]
+    hub = FakeHubSpot(contactos=[contacto(nombre), contacto(nombre, etapa="customer")])
+    lista_evento.cruzar_crm(hub)
+    assert crm_de("UBEN") == ("cliente", "cliente", nombre)
+
+
+def test_a_first_name_alone_never_matches_a_contact(lista, reader):
+    lista_evento.sincronizar(reader)
+    db.execute("update lista_asistentes set nombre = 'Ben' where slack_user_id = 'UBEN'")
+    lista_evento.cruzar_crm(FakeHubSpot(contactos=[contacto("Ben"), contacto("Ben Other")]))
+    assert crm_de("UBEN") == ("prospecto", None, None)
+
+
+def test_the_company_match_wins_over_the_person_match(lista, reader):
+    persona = con_dossier("UADA", "Ada Ruiz")
+    db.execute("update prospects set company_domain = 'acme.com' where id = %s", (persona["id"],))
+    lista_evento.sincronizar(reader)
+    nombre = asistentes()["UADA"]["nombre"]
+    hub = FakeHubSpot(con_deal=[empresa("Acme", "acme.com")], contactos=[contacto(nombre, "Otra")])
+    lista_evento.cruzar_crm(hub)
+    assert crm_de("UADA") == ("prospecto", "conocido", "Acme")
 
 
 def test_the_crm_is_not_asked_again_before_its_time(lista, reader):

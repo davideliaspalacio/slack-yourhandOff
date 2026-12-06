@@ -180,12 +180,37 @@ def _indice(empresas: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
     return por_dominio, por_nombre
 
 
+def _clave_persona(nombre: str | None) -> str:
+    """Nombre y apellido en minúsculas y sin signos, para comparar a una persona de la
+    lista con un contacto de HubSpot. Con una sola palabra no se compara: "Mike" sería
+    cualquiera."""
+    palabras = "".join(c if c.isalnum() else " " for c in (nombre or "").lower()).split()
+    return " ".join(palabras) if len(palabras) >= 2 else ""
+
+
+def _indice_personas(contactos: list[dict]) -> dict[str, tuple[str, str]]:
+    """Por nombre completo: (etiqueta, lo que se enseña). Cliente gana a conocido cuando
+    hay dos contactos con el mismo nombre."""
+    indice: dict[str, tuple[str, str]] = {}
+    for contacto in contactos:
+        clave = _clave_persona(contacto.get("nombre"))
+        if not clave:
+            continue
+        etiqueta = "cliente" if contacto.get("etapa") == "customer" else "conocido"
+        if clave in indice and indice[clave][0] == "cliente":
+            continue
+        indice[clave] = (etiqueta, contacto.get("empresa") or contacto.get("nombre") or "")
+    return indice
+
+
 def cruzar_crm(cliente=None) -> int:
     """Marca en cada lista quién es cliente y con quién ya hubo un deal (0044).
 
     Pregunta a HubSpot (solo lee) por las empresas con etapa `customer` y por las que
     tienen algún deal o están en `opportunity`, y las cruza con la empresa de cada
-    asistente: primero por dominio, luego por nombre. Devuelve cuántas filas cambió.
+    asistente: primero por dominio, luego por nombre. A quien su empresa no cruza se le
+    busca como persona entre los contactos de HubSpot que tienen un deal, por nombre y
+    apellido. Devuelve cuántas filas cambió.
     Con HubSpot apagado, sin llave o en su tope diario no hace nada: se reintenta en la
     pasada siguiente. Lo ya marcado se conserva hasta que un cruce diga otra cosa."""
     listas = db.fetch_all(
@@ -200,6 +225,7 @@ def cruzar_crm(cliente=None) -> int:
         clientes = cliente.empresas_donde("lifecyclestage", "EQ", "customer")
         conocidos = cliente.empresas_donde("num_associated_deals", "GT", "0")
         conocidos += cliente.empresas_donde("lifecyclestage", "EQ", "opportunity")
+        personas = _indice_personas(cliente.contactos_con_deal())
     except hubspot.HubSpotError as exc:
         # Apagado, sin llave, en su tope o caído: se reintenta en media hora, no en cada
         # vuelta del bucle.
@@ -216,7 +242,7 @@ def cruzar_crm(cliente=None) -> int:
     for lista in listas:
         filas = db.fetch_all(
             """
-            select a.slack_user_id, a.crm, a.crm_empresa,
+            select a.slack_user_id, a.nombre, a.crm, a.crm_empresa,
                    coalesce(nullif(p.company_domain_override, ''), nullif(p.company_domain, ''),
                             d.content -> 'empresa' ->> 'dominio') as dominio,
                    coalesce(nullif(p.company_name_override, ''), nullif(p.company_name, ''),
@@ -240,6 +266,11 @@ def cruzar_crm(cliente=None) -> int:
                 if hallada is not None:
                     crm, empresa = etiqueta, (hallada or fila["empresa"] or "")[:200] or None
                     break
+            if crm is None:
+                # La empresa no cruza: quizá la persona sí, como contacto con un deal.
+                persona = personas.get(_clave_persona(fila["nombre"]))
+                if persona is not None:
+                    crm, empresa = persona[0], persona[1][:200] or None
             if (crm, empresa) != (fila["crm"], fila["crm_empresa"]):
                 db.execute(
                     "update lista_asistentes set crm = %s, crm_empresa = %s "
