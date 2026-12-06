@@ -387,20 +387,16 @@ def _empresa_conocida(persona: dict) -> tuple[str | None, str | None]:
 
 
 def _empresa_ya_apuntada(dominio: str) -> str | None:
-    """El id de HubSpot que ya tenemos para ese dominio: de otra persona de un
-    evento, o de la sincronización general (`prospects.hubspot_company_id`).
+    """El id de HubSpot que ya tenemos para ese dominio, de otra persona de un evento.
 
     Va antes que la búsqueda en HubSpot: su índice tarda en ver una empresa recién
-    creada, y sin esto la segunda persona de la misma empresa la crearía otra vez."""
+    creada, y sin esto la segunda persona de la misma empresa la crearía otra vez. Solo
+    se fía del dominio con el que ESTE módulo guardó el id; el de `prospects` no sirve,
+    porque el dominio de una ficha puede cambiar después de sincronizarse y el id
+    apuntaría a otra empresa."""
     fila = db.fetch_one(
         "select hubspot_company_id from lista_asistentes "
         "where hubspot_company_dominio = %s and hubspot_company_id is not null limit 1",
-        (dominio,),
-    ) or db.fetch_one(
-        "select hubspot_company_id from prospects "
-        "where hubspot_estado = 'sincronizada' and hubspot_company_id is not null "
-        "and lower(coalesce(nullif(btrim(company_domain_override), ''), company_domain)) = %s "
-        "limit 1",
         (dominio,),
     )
     return fila["hubspot_company_id"] if fila else None
@@ -624,9 +620,11 @@ def _sincronizar_una(cliente, asistente: dict) -> bool | None:
         registrar = True
         try:
             if isinstance(exc, NotaSinConfirmar):
-                # No se reintenta ni gasta intento: la nota se queda reservada.
+                # No se reintenta ni gasta intento: la nota se queda reservada. La hora
+                # del intento es la que enfría la pasada (`_enfriando`).
                 db.execute(
                     "update lista_asistentes set hubspot_estado = 'sin_confirmar', "
+                    "hubspot_intento_at = now(), "
                     "hubspot_error = %s where lista_id = %s and slack_user_id = %s",
                     (
                         (
@@ -682,6 +680,22 @@ def _sincronizar_una(cliente, asistente: dict) -> bool | None:
 
 # --- la pasada ---------------------------------------------------------------
 
+# Tras una nota que no se pudo confirmar (HubSpot contestó con un 5xx o no contestó) no
+# se manda nada más durante este rato. Sin esto, una caída de diez minutos dejaría una
+# nota aparcada en cada vuelta, y una nota aparcada no se reenvía nunca.
+MINUTOS_ENFRIAR = 10
+
+
+def _enfriando() -> bool:
+    return (
+        db.fetch_one(
+            "select 1 as hay from lista_asistentes where hubspot_estado = 'sin_confirmar' "
+            "and hubspot_intento_at > now() - make_interval(mins => %s) limit 1",
+            (MINUTOS_ENFRIAR,),
+        )
+        is not None
+    )
+
 
 def _sincronizar() -> int:
     if not db_config.value(CLAVE_ACTIVO, True):
@@ -699,7 +713,7 @@ def _sincronizar() -> int:
     # Crear el cliente no llama a nadie. Con el cupo del día gastado la pasada se
     # salta entera aquí, sin coger a nadie ni apuntar nada en cada vuelta.
     cliente = _cliente()
-    if cliente.llamadas_restantes() <= 0:
+    if cliente.llamadas_restantes() <= 0 or _enfriando():
         return 0
 
     fin = _reloj() + SEGUNDOS_POR_PASADA

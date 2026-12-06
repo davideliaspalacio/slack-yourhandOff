@@ -545,7 +545,9 @@ def test_two_people_from_the_same_new_company_do_not_create_it_twice(hubspot, li
     assert fila("U2")["hubspot_company_id"] == "201"
 
 
-def test_the_company_the_general_sync_already_wrote_is_reused(hubspot, lista):
+def test_the_company_id_of_the_general_sync_is_not_trusted(hubspot, lista):
+    # El dominio de una ficha puede cambiar después de sincronizarse: su id podría ser
+    # ya el de otra empresa. Se pregunta a HubSpot.
     p = persona("UOTRA", email="cto@acme.com")
     db.execute(
         "update prospects set hubspot_estado = 'sincronizada', hubspot_company_id = '555' "
@@ -557,17 +559,15 @@ def test_the_company_the_general_sync_already_wrote_is_reused(hubspot, lista):
 
     hubspot_evento.sincronizar_pendientes()
 
-    assert "buscar_empresa_por_dominio" not in hubspot.llamadas
-    assert hubspot.empresas_creadas == []
-    assert hubspot.asociaciones == [("101", "555")]
+    assert "buscar_empresa_por_dominio" in hubspot.llamadas
+    assert all(empresa != "555" for _, empresa in hubspot.asociaciones)
 
 
 def test_a_known_company_id_that_no_longer_exists_is_looked_up_again(hubspot, lista):
-    p = persona("UOTRA", email="cto@acme.com")
     db.execute(
-        "update prospects set hubspot_estado = 'sincronizada', hubspot_company_id = '555' "
-        "where id = %s",
-        (p["id"],),
+        "insert into lista_asistentes (lista_id, slack_user_id, hubspot_company_id, "
+        "hubspot_company_dominio) values (%s, 'UOTRA', '555', 'acme.com')",
+        (lista,),
     )
     persona(dossier=DOSSIER_OK)
     asistente(lista)
@@ -803,6 +803,11 @@ def test_a_note_that_may_have_arrived_is_never_sent_again_and_is_flagged(
     # La reserva se queda puesta: es lo que impide mandarla otra vez.
     assert primera["hubspot_at"] is not None and primera["hubspot_note_id"] is None
     assert segunda["hubspot_at"] is None
+
+    # Mientras HubSpot puede seguir caído no se manda nada más: la pasada siguiente no
+    # aparca también "two".
+    assert hubspot_evento.sincronizar_pendientes() == 0
+    assert notas_guardadas()[1]["hubspot_at"] is None
 
     # Ni enseguida ni horas después se vuelve a mandar "one"; "two" sí sale.
     hubspot.falla_desde_nota = None
