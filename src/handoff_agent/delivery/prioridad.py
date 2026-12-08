@@ -188,16 +188,47 @@ def visible(valor: str | None) -> str | None:
     return valor if valor in NIVELES and activa() else None
 
 
+# A quién se etiqueta en lo que corre (0053): el id de AG en el Slack de HANDOFF (U… o
+# W…), no el del Founders Club. La misma forma que valida la base.
+USUARIO_SLACK = re.compile(r"^[UW][A-Z0-9]{8,}$")
+# Qué niveles llevan la etiqueta. Solo lo rojo: etiquetarlo en todo sería volver al
+# ruido que pidió quitar, y una etiqueta que sale siempre deja de avisar.
+NIVELES_CON_MENCION = (AHORA,)
+
+
+def mencion(valor: str | None) -> str:
+    """`<@U…>` si este nivel etiqueta a alguien (`avisar_a` en config), o cadena vacía.
+
+    AG lo pidió: "las alertas rojas, que siempre me etiqueten". La etiqueta es lo que
+    hace que Slack le mande la notificación aunque tenga el canal en silencio. Nunca
+    puede costar un aviso: sin clave, con un valor que no sea un id de usuario, o si la
+    base falla, el aviso sale sin etiqueta, como antes."""
+    if valor not in NIVELES_CON_MENCION:
+        return ""
+    try:
+        quien = db_config.value("avisar_a", "").strip().upper()
+    except Exception:
+        logger.exception("prioridad: no se pudo leer a quién etiquetar; el aviso sale sin ella")
+        return ""
+    return f"<@{quien}>" if USUARIO_SLACK.match(quien) else ""
+
+
 def marca(valor: str | None) -> str:
-    """`🔴 *ACT NOW*`, o cadena vacía si no hay nivel que pintar."""
-    return f"{EMOJI[valor]} *{ETIQUETAS[valor]}*" if valor in NIVELES else ""
+    """`🔴 *ACT NOW*` (y, en lo rojo, la etiqueta de `mencion` detrás: `🔴 *ACT NOW* ·
+    <@U…>`), o cadena vacía si no hay nivel que pintar."""
+    if valor not in NIVELES:
+        return ""
+    base = f"{EMOJI[valor]} *{ETIQUETAS[valor]}*"
+    quien = mencion(valor)
+    return f"{base} · {quien}" if quien else base
 
 
 def cabecera(texto: str, valor: str | None) -> str:
     """La cabecera de un aviso con su nivel delante. Sin nivel, la cabecera de siempre.
 
-    Todo lo que se añade es texto fijo de este módulo (como mucho 15 caracteres más el
-    separador): no puede romper el `mrkdwn` ni acercar un bloque a su tope."""
+    Todo lo que se añade es texto fijo de este módulo (la marca y, en lo rojo, la
+    etiqueta de `mencion`, que solo sale si tiene forma de id de usuario): no puede
+    romper el `mrkdwn` ni acercar un bloque a su tope."""
     return f"{marca(valor)} · {texto}" if valor in NIVELES else texto
 
 
@@ -212,7 +243,7 @@ def resumen(texto: str, valor: str | None) -> str:
 _MARCA = re.compile(
     r"^(?:🔴|🟡|⚪|:red_circle:|:large_yellow_circle:|:white_circle:) \*(?:"
     + "|".join(re.escape(e) for e in ETIQUETAS.values())
-    + r")\* · "
+    + r")\* · (?:<@[UW][A-Z0-9]+> · )?"
 )
 
 
