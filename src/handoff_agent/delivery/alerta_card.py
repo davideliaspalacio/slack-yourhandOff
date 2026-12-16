@@ -28,7 +28,13 @@ bloque `context`):
   cita:      "> `" + QUOTE_CHARS (300) caracteres escapados (5x al escapar '&') + "`"
              (código en línea para que ninguna URL se autoenlace, ver card._quote) ~ 1505
   dossier:   "Dossier: fit " + NUM_CHARS + "/3 · " + etiqueta fija              ~  60
+  historia:  la línea de `reaviso.linea` (texto fijo y dos fechas), en su propio
+             bloque `context`, o tras el nombre en la alerta de un hilo           ~ 140
 Todo muy por debajo de los topes.
+
+Quien vuelve después de haber sido contactado (`delivery/reaviso.py`, punto 10) lleva
+su historia justo debajo de la cabecera, antes de la cita: "Contacted before", cuándo y
+el último resultado. La línea llega ya escrita (`historia`); aquí solo se coloca.
 
 La alerta de un hilo (`build_hilo`) junta en una tarjeta a todas las personas
 que, en un mismo hilo, dijeron tener la necesidad: "In a thread:" con el
@@ -119,15 +125,19 @@ def build(
     dossier: dict | None,
     permalink: str | None,
     prioridad: str | None = None,
+    historia: str | None = None,
 ) -> list[dict]:
     """`senal`: dict de signals/procesar (tipo, cita, slack_user_id...). `person`:
     fila de `prospects` (quien publica se asegura de que exista; con None la tarjeta
     sale sin "Contacted"/"Discard", que no tendrían a quién aplicarse). `dossier`:
     el `content` del último dossier, o None si todavía no hay. `prioridad`: el nivel
-    que decidió `prioridad.py`, que va delante de la cabecera; sin él, la de siempre."""
+    que decidió `prioridad.py`, que va delante de la cabecera; sin él, la de siempre.
+    `historia`: la línea de `reaviso.linea` si es alguien ya contactado que vuelve."""
     titulo = niveles.cabecera(f"🗣️ *THEY ASKED · {tipo_label(senal.get('tipo'))}*", prioridad)
     header = titulo + "\n" + _who(senal, person, dossier)
     blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": header}}]
+    if historia:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": historia}]})
 
     cita = senal.get("cita")
     if isinstance(cita, str) and cita.strip():
@@ -173,7 +183,8 @@ def build_hilo(post: str | None, entradas: list[dict], prioridad: str | None = N
     """`post`: texto del mensaje principal del hilo, o None si no está guardado.
     `entradas`: una por persona, en orden, como dicts con `senal` (la de
     signals/alertas: tipo, cita, slack_user_id...), `person` (fila de `prospects`
-    o None) y `permalink` (de su respuesta, o None). Se pintan como mucho
+    o None), `permalink` (de su respuesta, o None) y, si esa persona vuelve después de
+    haber sido contactada, `historia` (la línea de `reaviso.linea`). Se pintan como mucho
     `MAX_PERSONAS_HILO`; quien llama ya no debería mandar más."""
     entradas = entradas[:MAX_PERSONAS_HILO]
     tipo = tipo_label(((entradas[0] if entradas else {}).get("senal") or {}).get("tipo"))
@@ -197,6 +208,8 @@ def build_hilo(post: str | None, entradas: list[dict], prioridad: str | None = N
         if propio != tipo:
             # Cada uno puede necesitar algo distinto aunque estén en el mismo hilo.
             linea += f" · {propio}"
+        if entrada.get("historia"):
+            linea += "\n" + entrada["historia"]
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": linea}})
         cita = senal.get("cita")
         if isinstance(cita, str) and cita.strip():

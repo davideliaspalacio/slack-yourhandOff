@@ -540,6 +540,8 @@ def test_adjustable_settings_match_what_the_panel_lets_you_touch(equipo):
         "rojos_marcador_dia",
         "rojos_marcador_hora",
     }
+    # Y la ventana del reaviso (0058), por lo mismo.
+    solo_panel |= {"rojos_reaviso_dias"}
     assert propios <= del_panel
     assert solo_panel <= del_panel
     assert set(mcp_escritura.UMBRALES) == del_panel - propios - solo_panel
