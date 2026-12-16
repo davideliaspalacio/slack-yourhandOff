@@ -16,6 +16,12 @@ alerta por señal, respetando cuatro frenos y las paradas del sistema:
   recibe alerta (una necesidad nueva de alguien ya contactado es justo el
   momento de volver), así que aquí no se usa `NO_ALERT_STATES`.
 
+Ese momento de volver tiene nombre desde 0055: el **reaviso** (`delivery/reaviso.py`,
+`rojos_reaviso_activo`). Si quien escribe ya fue contactado y su mensaje es posterior
+al contacto, la señal no se pierde por `alertas_dias_misma_persona`, sale en rojo y
+lleva su historia (cuándo se le contactó y cómo quedó). Es la única regla que se salta,
+y como mucho una vez por persona y ventana; todo lo demás de esta lista sigue igual.
+
 Quien escribe puede no tener ficha todavía (la crea el research, que va minutos
 por detrás). Antes de publicar se le asegura una (`signals/ficha.py`, por el mismo
 camino que el research): sin ella la alerta salía sin "Contacted"/"Discard"/"Open
@@ -61,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 from .. import db, db_config, guards, ledger
 from ..config import load_settings
-from ..delivery import alerta_card, prioridad, rojos, slack_writer
+from ..delivery import alerta_card, prioridad, reaviso, rojos, slack_writer
 from . import ficha, procesar
 
 logger = logging.getLogger(__name__)
@@ -229,13 +235,37 @@ def _registrar(action: str, payload: dict, prospect_id: str | None = None) -> No
 
 def _nivel(senales: list[dict]) -> str | None:
     """Cuánto corre la alerta (0039): lo decide `prioridad.py` por la confianza con la
-    que se detectó la necesidad. Una alerta de hilo junta varias: manda la que más."""
+    que se detectó la necesidad. Una alerta de hilo junta varias: manda la que más.
+    Quien vuelve después de haber sido contactado (`reaviso.py`) corre siempre."""
     return prioridad.visible(
         prioridad.mas_urgente(
-            prioridad.nivel(prioridad.PIDIERON, confianza=senal.get("confianza"))
+            reaviso.NIVEL
+            if senal.get("reaviso")
+            else prioridad.nivel(prioridad.PIDIERON, confianza=senal.get("confianza"))
             for senal in senales
         )
     )
+
+
+def _historia(senal: dict) -> str | None:
+    """La línea "Contacted before" de quien vuelve, o None si la señal no es un reaviso."""
+    vuelta = senal.get("reaviso")
+    return reaviso.linea(vuelta) if vuelta else None
+
+
+def _registrar_rojo(senal: dict, canal: str, ts: str, prospect_id: object) -> None:
+    """Lo rojo queda apuntado para su seguimiento (0055), con el nivel de ESTA señal (en
+    una alerta de hilo, no el del mensaje); y si es alguien que vuelve, también como
+    reaviso. Va después de todo y no puede lanzar."""
+    vuelve = bool(senal.get("reaviso"))
+    try:
+        nivel = _nivel([senal])
+    except Exception:
+        logger.exception("alertas: no se pudo saber el nivel de %s para apuntarlo", senal["id"])
+        return
+    rojos.registrar(canal, ts, prioridad.PIDIERON, prospect_id, nivel=nivel, reaviso=vuelve)
+    if vuelve and prospect_id:
+        reaviso.anotar(prospect_id, senal.get("id"))
 
 
 def _publicar_una(senal: dict, persona: dict | None, reader) -> bool:
@@ -250,12 +280,14 @@ def _publicar_una(senal: dict, persona: dict | None, reader) -> bool:
             )
             dossier = fila["content"] if fila else None
         nivel = _nivel([senal])
+        historia = _historia(senal)
         bloques = alerta_card.build(
-            senal, persona, dossier, _permalink(reader, senal), prioridad=nivel
+            senal, persona, dossier, _permalink(reader, senal), prioridad=nivel, historia=historia
         )
-        canal, ts = slack_writer.post_card(
-            bloques, prioridad.resumen(alerta_card.summary(senal, persona), nivel)
-        )
+        resumen = alerta_card.summary(senal, persona)
+        if historia:
+            resumen += f" · {reaviso.RESUMEN}"
+        canal, ts = slack_writer.post_card(bloques, prioridad.resumen(resumen, nivel))
     except Exception as exc:
         logger.exception("alertas: no se pudo publicar la alerta de %s", senal["ts"])
         try:
@@ -290,7 +322,7 @@ def _publicar_una(senal: dict, persona: dict | None, reader) -> bool:
         prospect_id,
     )
     # Lo rojo queda apuntado para su seguimiento (0055). No lanza; solo apunta ACT NOW.
-    rojos.registrar(canal, ts, prioridad.PIDIERON, prospect_id, nivel=nivel)
+    _registrar_rojo(senal, canal, ts, prospect_id)
     return True
 
 
@@ -304,6 +336,13 @@ def _persona_y_motivo(senal: dict, ventana: datetime) -> tuple[dict | None, str 
         return persona, MOTIVO_DESCARTADO
     if persona and persona["sin_tarjeta"]:
         return persona, MOTIVO_SIN_TARJETA
+    # Alguien ya contactado que vuelve con una necesidad nueva (punto 10): es lo único
+    # que no frena la ventana de la misma persona. Queda dicho en la propia señal, para
+    # que quien publica la pinte en rojo y con su historia. `reaviso.de` no lanza.
+    vuelta = reaviso.de(persona, senal)
+    if vuelta is not None:
+        senal["reaviso"] = vuelta
+        return persona, None
     if _misma_persona_reciente(senal["slack_user_id"], ventana):
         return persona, MOTIVO_MISMA_PERSONA
     return persona, None
@@ -412,7 +451,12 @@ def _publicar_hilo(grupo: list[dict], reader, ventana: datetime) -> bool | None:
             (channel_id, thread_ts),
         )
         entradas = [
-            {"senal": senal, "person": persona, "permalink": _permalink(reader, senal)}
+            {
+                "senal": senal,
+                "person": persona,
+                "permalink": _permalink(reader, senal),
+                "historia": _historia(senal),
+            }
             for senal, persona in elegidas
         ]
         nivel = _nivel([senal for senal, _ in elegidas])
@@ -462,13 +506,7 @@ def _publicar_hilo(grupo: list[dict], reader, ventana: datetime) -> bool | None:
     # Una fila por persona del hilo (0055): cada una se atiende por separado, y cada
     # una con el nivel de SU señal, no con el del mensaje. No lanza.
     for senal, persona in elegidas:
-        rojos.registrar(
-            canal,
-            ts,
-            prioridad.PIDIERON,
-            persona["id"] if persona else None,
-            nivel=_nivel([senal]),
-        )
+        _registrar_rojo(senal, canal, ts, persona["id"] if persona else None)
     return True
 
 

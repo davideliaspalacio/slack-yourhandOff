@@ -153,6 +153,23 @@ def _eventos_canal(reader) -> None:
         logger.info("eventos: %d aviso(s) publicado(s)", avisos)
 
 
+def _rojos_sugerencias() -> None:
+    """La respuesta sugerida de cada aviso rojo (punto 7, 0058): en el hilo del aviso,
+    después de publicarlo, para que el aviso nunca espere al modelo. Va detrás de las
+    alertas y los eventos de esta misma vuelta, que son quienes publican lo rojo.
+    Apagada (`rojos_sugerencia_activa`) no hace nada, y `publicar` no lanza; esta guarda
+    es la segunda línea."""
+    try:
+        from ..delivery import sugerencia_rojo
+
+        publicadas = sugerencia_rojo.publicar()
+    except Exception:
+        logger.exception("sugerencias de avisos rojos fallidas; los avisos siguen igual")
+        return
+    if publicadas:
+        logger.info("avisos rojos: %d respuesta(s) sugerida(s) en su hilo", publicadas)
+
+
 def _miembros_nuevos(reader) -> None:
     """Los avisos de bienvenida a quien acaba de entrar al club (0037).
 
@@ -562,6 +579,7 @@ def run_loop(
             _decisor()
             _senales(reader)
             _eventos_canal(reader)
+            _rojos_sugerencias()
             _miembros_nuevos(reader)
             _listas_evento(reader)
             _hubspot_evento()
