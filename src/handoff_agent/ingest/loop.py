@@ -426,6 +426,22 @@ def _reporte_contratando() -> None:
         logger.info("reporte semanal: %d empresa(s) contratando", lineas)
 
 
+def _marcador_rojos() -> None:
+    """El marcador semanal de lo rojo (0055, punto 9): cuántos avisos ACT NOW salieron la
+    semana pasada y qué fue de ellos, solo números. Se mira en la misma pasada que el
+    reporte semanal; `publicar` solo hace algo con su interruptor encendido, el día y a
+    la hora configurados, una vez por semana, y no lanza. Esta guarda es la segunda
+    línea."""
+    try:
+        # Importado aquí para que este bloque sea todo lo que el marcador toca del bucle.
+        from ..delivery import marcador_rojos
+
+        if marcador_rojos.publicar():
+            logger.info("marcador semanal de avisos rojos publicado")
+    except Exception:
+        logger.exception("marcador semanal fallido; se reintenta en la pasada siguiente")
+
+
 def _avisos_seguimiento(reader=None) -> None:
     """Los avisos inmediatos de las conversaciones que ya pasaron de su plazo (0029).
 
@@ -556,6 +572,7 @@ def run_loop(
                 _resumen_del_dia(reader)
                 _resumen_saludos(reader)
                 _reporte_contratando()
+                _marcador_rojos()
                 _resumen_evento()
 
             _radar()
