@@ -428,6 +428,7 @@ def _publicar(ahora: datetime) -> int:
 
     tope = db_config.value("dm_sugerencias_por_dia", sugerencia.POR_DIA)
     publicadas = 0
+    sin_tiempo = rojos.plazo()
     for aviso_id in pendientes:
         # Se cuenta en cada vuelta: cada llamada de esta misma pasada ya gastó cupo.
         if sugerencia._generadas_hoy(ahora) >= tope:
@@ -437,6 +438,11 @@ def _publicar(ahora: datetime) -> int:
             continue
         if _una(aviso_id):
             publicadas += 1
+        if sin_tiempo():
+            # El modelo o Slack van lentos: las demás esperan a la vuelta siguiente (no
+            # están reservadas), para no tener parado el bucle.
+            logger.warning("sugerencias de avisos: se acabó el tiempo de la pasada")
+            break
     return publicadas
 
 

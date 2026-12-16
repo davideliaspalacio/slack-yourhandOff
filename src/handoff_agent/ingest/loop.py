@@ -159,7 +159,8 @@ def _eventos_canal(reader) -> None:
 def _rojos_sugerencias() -> None:
     """La respuesta sugerida de cada aviso rojo (punto 7, 0058): en el hilo del aviso,
     después de publicarlo, para que el aviso nunca espere al modelo. Va detrás de las
-    alertas y los eventos de esta misma vuelta, que son quienes publican lo rojo.
+    alertas y los eventos de esta misma vuelta, que son quienes publican lo rojo, y
+    detrás del resto de pasadas de siempre: llama al modelo y no puede hacerlas esperar.
     Apagada (`rojos_sugerencia_activa`) no hace nada, y `publicar` no lanza; esta guarda
     es la segunda línea."""
     try:
@@ -469,7 +470,7 @@ def _reporte_contratando() -> None:
 def _marcador_rojos() -> None:
     """El marcador semanal de lo rojo (0055, punto 9): cuántos avisos ACT NOW salieron la
     semana pasada y qué fue de ellos, solo números. Se mira en la misma pasada que el
-    reporte semanal; `publicar` solo hace algo con su interruptor encendido, el día y a
+    reporte semanal, detrás de todo lo que ya había en ella; `publicar` solo hace algo con su interruptor encendido, el día y a
     la hora configurados, una vez por semana, y no lanza. Esta guarda es la segunda
     línea."""
     try:
@@ -515,9 +516,11 @@ def _rojos_cierre() -> None:
 def _rojos_recordatorios() -> None:
     """Lo que sale de un aviso rojo que nadie ha tocado (0055): los recordatorios en su
     hilo y el escalado (`recordatorios_rojos.py`), y el cierre del día
-    (`cierre_dia_rojos.py`). Va justo después de `_rojos_cierre`, que acaba de cerrar lo
-    que ya se atendió. Cada uno detrás de su interruptor, apagados de fábrica, y ninguno
-    lanza; estas guardas son la segunda línea, y una no se lleva a la otra."""
+    (`cierre_dia_rojos.py`). Va al final de la pasada del rastro: detrás de
+    `_rojos_cierre` y de `_avisos_seguimiento`, que acaban de cerrar lo que ya se
+    atendió, y detrás de los resúmenes de siempre, para no retrasarlos si Slack falla.
+    Cada uno detrás de su interruptor, apagados de fábrica, y ninguno lanza; estas
+    guardas son la segunda línea, y una no se lleva a la otra."""
     try:
         mensajes = recordatorios_rojos.pasada()
     except Exception:
@@ -627,7 +630,6 @@ def run_loop(
                 next_rastro = clock() + dms.MINUTOS_ENTRE_PASADAS * 60
                 _rastro_dms(reader)
                 _rojos_cierre()
-                _rojos_recordatorios()
                 _texto_dms(reader)
                 # Con el lector: los hilos, las menciones y la gente sin ficha (0038)
                 # se comprueban contra Slack antes de avisar. Solo lee.
@@ -635,21 +637,30 @@ def run_loop(
                 _resumen_del_dia(reader)
                 _resumen_saludos(reader)
                 _reporte_contratando()
-                _marcador_rojos()
                 _resumen_evento()
+                # Lo nuevo de lo rojo (0055) va DESPUÉS de todo lo que ya había en esta
+                # pasada: si Slack o la base fallan, sus reintentos no retrasan ni el
+                # resumen del día ni los avisos de seguimiento. Y los recordatorios salen
+                # cuando `_avisos_seguimiento` ya cerró lo que vio contestado en vivo.
+                _rojos_recordatorios()
+                _marcador_rojos()
 
             _radar()
             _decisor()
             _senales(reader)
             _eventos_canal(reader)
-            _rojos_sugerencias()
             _miembros_nuevos(reader)
             _listas_evento(reader)
             _hubspot_evento()
-            _resultados_contacto()
             if clock() >= next_hubspot:
                 next_hubspot = clock() + MINUTOS_ENTRE_PASADAS_HUBSPOT * 60
                 _hubspot()
+            # Lo nuevo de lo rojo (0055) que va en cada vuelta, detrás de todo lo que ya
+            # había: las sugerencias llaman al modelo y las dos publican en Slack, y
+            # ninguna puede hacer esperar a un aviso de los de siempre. Las sugerencias
+            # siguen yendo después de las alertas y los eventos, que publican lo rojo.
+            _rojos_sugerencias()
+            _resultados_contacto()
 
             try:
                 result = run_next_job(reader)

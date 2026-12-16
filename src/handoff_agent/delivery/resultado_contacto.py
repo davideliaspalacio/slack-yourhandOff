@@ -872,7 +872,16 @@ def _seguir(ahora: datetime) -> int:
         _SQL_ESPERAS,
         {"tope": MAX_AVISOS_ESPERA, "ahora": ahora, "dias": dias, "limite": ESPERAS_POR_PASADA},
     )
-    return sum(1 for fila in filas if _avisar_espera(fila, dias, ahora))
+    publicados = 0
+    sin_tiempo = rojos.plazo()
+    for fila in filas:
+        publicados += 1 if _avisar_espera(fila, dias, ahora) else 0
+        if sin_tiempo():
+            # El modelo o Slack van lentos: el resto espera a la pasada siguiente, para
+            # no tener parado el bucle.
+            logger.warning("resultado: se acabó el tiempo de la pasada; el resto espera")
+            break
+    return publicados
 
 
 def seguir_esperas(ahora: datetime | None = None) -> int:

@@ -406,6 +406,7 @@ def _pasada(ahora: datetime) -> int:
 
     publicados = 0
     hilos = 0
+    sin_tiempo = rojos.plazo()
     for grupo in _por_mensaje([aviso for aviso in rojos.abiertos() if _con_hilo(aviso)]):
         if hilos >= MAX_HILOS_POR_PASADA:
             logger.warning("recordatorios: tope de hilos por pasada; el resto espera")
@@ -415,10 +416,15 @@ def _pasada(ahora: datetime) -> int:
         except Exception:
             # Un mensaje que falla no se lleva a los demás.
             logger.exception("recordatorios: un aviso falló; se sigue con los demás")
-            continue
+            salieron = 0
         if salieron:
             hilos += 1
             publicados += salieron
+        if sin_tiempo():
+            # Slack va lento o no contesta: el tope de hilos solo cuenta lo que sale, y
+            # sin esto una pasada con muchos avisos tendría parado el bucle entero.
+            logger.warning("recordatorios: se acabó el tiempo de la pasada; el resto espera")
+            break
     return publicados
 
 

@@ -16,8 +16,8 @@ uno en su módulo y detrás de su interruptor. Aquí vive solo lo que comparten:
   pasada barata del bucle que mira lo que nadie avisa -- la persona fue descartada por
   otro camino, él le escribió por mensaje directo, o el aviso lleva demasiados días.
 - **Leer** (`abiertos`, `obtener`, `de_mensaje`, `historial`).
-- **Los ajustes** (`ajuste`, `activo`, `calendario`) y **el horario** (`en_horario`,
-  `proxima_apertura`, `apertura_siguiente`).
+- **Los ajustes** (`ajuste`, `activo`, `calendario`), **el horario** (`en_horario`,
+  `proxima_apertura`, `apertura_siguiente`) y **el reloj de una pasada** (`plazo`).
 - **Dónde se publica lo que cuelga de un aviso** (`hilo_de`, `publicar_en_hilo`,
   `repartir`), con la regla de privacidad dentro.
 - **Las reservas** de las columnas compartidas (`reservar_recordatorio` y compañía), para
@@ -44,8 +44,9 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -99,6 +100,15 @@ TIPOS_DE_DMS = (prioridad.NO_LEIDO, prioridad.RESPONDER)
 RESERVA_MINUTOS = 10
 # Cuántos fallos seguidos al publicar un recordatorio antes de darlo por mandado.
 MAX_INTENTOS_RECORDATORIO = 3
+
+# Cuánto puede durar, como mucho, una pasada del bucle de las que cuelgan de este
+# registro (recordatorios, sugerencias, esperas). Con Slack o el modelo caídos cada
+# intento tarda lo que el tiempo de espera de la red (30 segundos), y sin este tope una
+# pasada con muchos avisos abiertos tendría parado el bucle entero -- la lectura del club
+# y los avisos de siempre -- durante minutos. Lo que no cabe espera a la pasada siguiente.
+SEGUNDOS_POR_PASADA = 20.0
+# El reloj con el que se mide (aparte, para que un test pueda poner el suyo).
+_reloj = time.monotonic
 
 ZONA_POR_DEFECTO = "America/New_York"
 
@@ -181,6 +191,15 @@ def persona_a_escalar() -> str | None:
     valor = ajuste("rojos_escalar_a")
     quien = valor.strip().upper() if isinstance(valor, str) else ""
     return quien if prioridad.USUARIO_SLACK.match(quien) else None
+
+
+def plazo(segundos: float | None = None) -> Callable[[], bool]:
+    """El reloj de una pasada: devuelve una función que dice si ya se agotó su tiempo
+    (`SEGUNDOS_POR_PASADA` por omisión). Quien la usa la mira DESPUÉS de cada intento de
+    publicar y, si ya venció, deja el resto para la pasada siguiente: así una pasada
+    siempre hace al menos un intento y nunca retiene el bucle mucho más que su tope."""
+    fin = _reloj() + (SEGUNDOS_POR_PASADA if segundos is None else segundos)
+    return lambda: _reloj() >= fin
 
 
 # ---------------------------------------------------------------------------------
