@@ -6,16 +6,23 @@ from handoff_agent.delivery import slack_writer
 
 class FakeBot:
     def __init__(self):
-        self.posted, self.updated = [], []
+        self.posted, self.updated, self.modales = [], [], []
+        self.post_error: Exception | None = None
         self.permalink = "https://acme.slack.com/archives/CHANDOFF/p1726000001000200"
         self.permalink_error: Exception | None = None
 
     def chat_postMessage(self, **kwargs):
+        if self.post_error:
+            raise self.post_error
         self.posted.append(kwargs)
         return {"ok": True, "channel": kwargs["channel"], "ts": "1726000001.000200"}
 
     def chat_update(self, **kwargs):
         self.updated.append(kwargs)
+        return {"ok": True}
+
+    def views_open(self, **kwargs):
+        self.modales.append(kwargs)
         return {"ok": True}
 
     def chat_getPermalink(self, **kwargs):
@@ -123,3 +130,103 @@ def test_card_permalink_refuses_without_a_bot_token(bot, monkeypatch):
     monkeypatch.delenv("HANDOFF_SLACK_BOT_TOKEN")
     with pytest.raises(slack_writer.SlackWriteRefused):
         slack_writer.card_permalink("CHANDOFF", "1726000001.000200")
+
+
+# -- Respuestas en un hilo y ventanas (0055) --
+
+HILO = "1726000000.000100"
+
+
+def test_a_thread_reply_goes_under_its_message_and_returns_its_ts(bot):
+    ts = slack_writer.post_hilo("CHANDOFF", HILO, [{"type": "divider"}], "still open")
+    assert ts == "1726000001.000200"
+    (publicado,) = bot.posted
+    assert (publicado["channel"], publicado["thread_ts"]) == ("CHANDOFF", HILO)
+    assert publicado["text"] == "still open" and publicado["blocks"] == [{"type": "divider"}]
+    # Nunca se difunde al canal: queda dentro del hilo.
+    assert "reply_broadcast" not in publicado
+
+
+def test_a_thread_reply_can_go_to_another_handoff_channel(bot):
+    slack_writer.post_hilo("G0PRIVATE1", HILO, [], "x")
+    assert bot.posted[0]["channel"] == "G0PRIVATE1"
+
+
+def test_a_thread_reply_is_never_written_in_a_founders_club_channel(bot, conn, monkeypatch):
+    """La misma invariante que `post_card` y `update_card`, por cualquiera de sus fuentes."""
+    monkeypatch.setenv("SLACK_CHANNEL_IDS", "C0WATCHED1")
+    db.execute("insert into canales (channel_id, nombre) values ('C0CLUBSEEN1', 'general')")
+    for canal in ("C0WATCHED1", "c0watched1", " C0CLUBSEEN1 "):
+        with pytest.raises(slack_writer.SlackWriteRefused):
+            slack_writer.post_hilo(canal, HILO, [], "x")
+    assert bot.posted == []
+
+
+def test_a_thread_reply_refuses_if_the_club_channels_cannot_be_checked(bot, monkeypatch):
+    monkeypatch.setattr(slack_writer, "_del_club", lambda canal: 1 / 0)
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.post_hilo("CHANDOFF", HILO, [], "x")
+    assert bot.posted == []
+
+
+@pytest.mark.parametrize("canal", ["", None, "general", "D0123456789", "U0123456789"])
+def test_a_thread_reply_needs_something_that_looks_like_a_channel(bot, canal):
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.post_hilo(canal, HILO, [], "x")
+    assert bot.posted == []
+
+
+@pytest.mark.parametrize("hilo", ["", None, "ayer", "1726000000", 1726000000.0001])
+def test_a_thread_reply_needs_a_parent_message(bot, hilo):
+    """Sin `thread_ts` sería un mensaje suelto en el canal: eso es `post_card`."""
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.post_hilo("CHANDOFF", hilo, [], "x")
+    assert bot.posted == []
+
+
+def test_a_thread_reply_refuses_without_a_bot_token(bot, monkeypatch):
+    monkeypatch.delenv("HANDOFF_SLACK_BOT_TOKEN")
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.post_hilo("CHANDOFF", HILO, [], "x")
+    assert bot.posted == []
+
+
+def test_a_thread_reply_never_falls_back_to_another_channel(bot, conn, monkeypatch):
+    """Si el canal no admite el mensaje, se avisa y no se publica en ningún otro sitio."""
+    from slack_sdk.errors import SlackApiError
+
+    avisos = []
+    monkeypatch.setattr(slack_writer.ops_alerts, "alert", lambda *a: avisos.append(a))
+    slack_writer._ya_anotado.clear()
+    bot.post_error = SlackApiError("x", {"ok": False, "error": "not_in_channel"})
+    with pytest.raises(slack_writer.DestinoNoDisponible):
+        slack_writer.post_hilo("G0PRIVATE1", HILO, [], "x")
+    assert bot.posted == [] and len(avisos) == 1
+    assert "G0PRIVATE1" in avisos[0][1] and "not posted anywhere else" in avisos[0][1]
+
+
+def test_any_other_slack_failure_in_a_thread_reaches_the_caller(bot):
+    bot.post_error = TimeoutError("lento")
+    with pytest.raises(TimeoutError):
+        slack_writer.post_hilo("CHANDOFF", HILO, [], "x")
+
+
+def test_a_modal_opens_for_whoever_clicked(bot):
+    vista = {"type": "modal", "title": {"type": "plain_text", "text": "Add a note"}}
+    slack_writer.open_modal("12345.98765.abcd", vista)
+    assert bot.modales == [{"trigger_id": "12345.98765.abcd", "view": vista}]
+    assert bot.posted == []
+
+
+@pytest.mark.parametrize("trigger", ["", "   ", None])
+def test_a_modal_needs_the_trigger_of_a_click(bot, trigger):
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.open_modal(trigger, {"type": "modal"})
+    assert bot.modales == []
+
+
+def test_a_modal_refuses_without_a_bot_token(bot, monkeypatch):
+    monkeypatch.delenv("HANDOFF_SLACK_BOT_TOKEN")
+    with pytest.raises(slack_writer.SlackWriteRefused):
+        slack_writer.open_modal("12345.98765.abcd", {"type": "modal"})
+    assert bot.modales == []

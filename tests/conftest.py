@@ -40,6 +40,12 @@ TABLES_TO_CLEAN = [
     "resumenes_prioridad",
     "resumen_lineas_cerradas",
     "resumenes_saludos",
+    "resultados_contacto",
+    # La reserva de la sugerencia de cada aviso rojo (0058).
+    "sugerencias_rojo",
+    "avisos_rojos",
+    "cierres_dia_rojos",
+    "marcadores_rojos",
     "reportes_contratando_lineas",
     "reportes_contratando",
     "deliveries",

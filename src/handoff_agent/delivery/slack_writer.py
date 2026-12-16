@@ -260,6 +260,67 @@ def post_card(
     return response["channel"], response["ts"]
 
 
+# La forma de un `ts` de Slack: lo único que se acepta como hilo.
+TS_MENSAJE = re.compile(r"^\d{1,12}\.\d{1,9}$")
+
+
+def post_hilo(channel: str, thread_ts: str, blocks: list[dict], text: str) -> str:
+    """Publica una respuesta en el hilo de un mensaje ya publicado en el Slack de
+    Handoff y devuelve su `ts` (0055: los recordatorios de un aviso rojo y la pregunta
+    de cómo fue un contacto).
+
+    `channel` y `thread_ts` son los que devolvió `post_card` al publicar ese mensaje (o
+    los del mensaje donde se pulsó un botón, ya comprobados por `web/app.py`). Pasa por
+    las mismas comprobaciones que `post_card` y `update_card` -- token propio del bot,
+    y nunca un canal del Founders Club -- y dos más: el canal tiene que parecer un id de
+    canal, salvo que sea el principal, y el hilo un `ts`.
+
+    A diferencia de `post_card`, aquí no hay canal de reserva, nunca: una respuesta
+    solo tiene sentido en el hilo de su mensaje, y lo que cuelga de un mensaje del canal
+    privado de los mensajes directos no puede acabar en otro sitio. Si el canal no
+    admite el mensaje se avisa y se lanza `DestinoNoDisponible`; cualquier otro fallo
+    de Slack se propaga tal cual. Nunca se difunde al canal (`reply_broadcast`): queda
+    dentro del hilo.
+    """
+    settings = load_settings()
+    _require_bot_token(settings)
+    _guard_target_channel(channel, settings)
+    canal = channel.strip().upper()
+    principal = (settings.handoff_channel_id or "").strip().upper()
+    if canal != principal and not CANAL_DESTINO.match(canal):
+        raise SlackWriteRefused("el canal del hilo no parece un id de canal de Slack")
+    if not isinstance(thread_ts, str) or not TS_MENSAJE.match(thread_ts):
+        raise SlackWriteRefused("falta el mensaje del que cuelga el hilo")
+    try:
+        # El canal, tal como vino: es el que Slack devolvió al publicar el mensaje.
+        response = _client().chat_postMessage(
+            channel=channel.strip(), thread_ts=thread_ts, blocks=blocks, text=text
+        )
+    except Exception as exc:
+        error = _error_de_destino(exc)
+        if error is None:
+            raise
+        _alertar_destino(canal, error, obligatorio=True)
+        raise DestinoNoDisponible(f"{canal}: {error}") from exc
+    return response["ts"]
+
+
+def open_modal(trigger_id: str, view: dict) -> None:
+    """Abre una ventana (modal) a quien acaba de pulsar un botón en el Slack de Handoff
+    (0055: "Add a note").
+
+    No publica en ningún canal: Slack solo la enseña a la persona cuyo clic generó ese
+    `trigger_id`, y el clic ya pasó la firma y la comprobación de canal de
+    `web/app.py`. Aun así exige el token propio del bot, como todo este módulo. Un
+    `trigger_id` caduca a los 3 segundos: si Slack lo rechaza, se propaga y quien llama
+    decide (lo normal es no hacer nada)."""
+    settings = load_settings()
+    _require_bot_token(settings)
+    if not isinstance(trigger_id, str) or not trigger_id.strip():
+        raise SlackWriteRefused("falta el trigger_id del clic")
+    _client().views_open(trigger_id=trigger_id, view=view)
+
+
 def card_permalink(channel: str, ts: str) -> str | None:
     """El enlace real de una tarjeta ya publicada -- lo que de verdad la abre.
 

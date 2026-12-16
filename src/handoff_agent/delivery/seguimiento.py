@@ -93,6 +93,7 @@ from . import (
     destinos,
     enlace_app,
     prioridad,
+    rojos,
     seguimiento_canal,
     slack_writer,
     sugerencia,
@@ -553,6 +554,8 @@ def _preparar(caso: Caso, reader, owner_id: str) -> Caso | None:
         respondio = seguimiento_canal.contestado(reader, owner_id, pendiente)
         if respondio:
             seguimiento_canal.resolver(pendiente)
+            # Ya le contestó: sus avisos rojos dejan de estar abiertos (0055). No lanza.
+            rojos.cerrar_de_persona(pendiente.prospect_id, rojos.RESPUESTA_DETECTADA)
         if respondio is not False:
             return None
         nombre = pendiente.nombre or seguimiento_canal.nombre_de(reader, pendiente.slack_user_id)
@@ -1057,8 +1060,27 @@ def _avisar(now: datetime | None, reader=None) -> int:
             _registrar(ACCION_AVISO, apunte)
         _registrar(ACCION_MENSAJE, {"tipo": "aviso", "canal": canal, "ts": ts})
         _marcar_avisados(tanda, ahora)
+        _registrar_rojos(tanda, nivel, canal, ts)
         publicados += len(tanda)
     return publicados
+
+
+def _registrar_rojos(tanda: list[Caso], nivel: str | None, canal: str, ts: str) -> None:
+    """Apunta en el registro de avisos rojos (0055) los casos de un aviso recién
+    publicado que corren de verdad: una fila por persona, y solo las que por sí mismas
+    son ACT NOW -- el mensaje lleva el nivel del caso que más corre, pero los demás no
+    son rojos por ir a su lado. Lo que sale de sus mensajes directos queda marcado como
+    privado. Va después de todo lo demás y no puede lanzar."""
+    if nivel != prioridad.AHORA:
+        return
+    for caso in tanda:
+        try:
+            if not caso.prospect_id or nivel_de(caso) != prioridad.AHORA:
+                continue
+        except Exception:
+            logger.exception("seguimiento: no se pudo saber si un caso era rojo")
+            continue
+        rojos.registrar(canal, ts, caso.tipo, caso.prospect_id, de_dms=caso.canal is None)
 
 
 def publicar_avisos(now: datetime | None = None, reader=None) -> int:

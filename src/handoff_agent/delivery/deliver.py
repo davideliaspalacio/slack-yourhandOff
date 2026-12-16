@@ -12,7 +12,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from .. import db, db_config, guards, ledger
-from . import bands, card, linkedin, prioridad, slack_writer
+from . import bands, card, linkedin, prioridad, rojos, slack_writer
 
 logger = logging.getLogger(__name__)
 # "descartado" es definitivo: nunca más avisa. "contactado" ya cumplió su
@@ -314,4 +314,7 @@ def deliver_for(prospect_id: str, reader, reason: str | None = None) -> str | No
             reservation["id"],
         )
 
+    # Lo rojo queda apuntado para su seguimiento (0055). No lanza y no decide nada: solo
+    # apunta si `nivel` es ACT NOW.
+    rojos.registrar(channel, ts, prioridad.RESEARCH, prospect_id, nivel=nivel)
     return band

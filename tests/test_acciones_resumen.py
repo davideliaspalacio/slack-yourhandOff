@@ -624,6 +624,8 @@ def test_already_replied_silences_the_dm_and_says_who_and_when(slack, client):
                 "usuario_id": "UAG",
                 "origen": "resumen",
                 "conversacion": "dm:DADA",
+                # Salió de un mensaje directo: no es historia para el canal principal.
+                "privado": True,
             },
         }
     ]
@@ -840,6 +842,8 @@ def test_contacted_on_a_dm_line_also_marks_the_conversation_as_replied(slack, cl
                 "usuario_id": "UAG",
                 "origen": "resumen",
                 "conversacion": "dm:DADA",
+                # Salió de un mensaje directo: no es historia para el canal principal.
+                "privado": True,
             },
         }
     ]

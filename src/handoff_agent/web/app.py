@@ -58,6 +58,9 @@ from ..delivery import (
     card,
     destinos,
     prioridad,
+    recordatorios_rojos,
+    resultado_contacto,
+    rojos,
     seguimiento_canal,
     slack_writer,
 )
@@ -233,6 +236,33 @@ def _apply_action(action_id: str, person: dict) -> str:
         (NEW_STATE[action_id], person["id"]),
     )
     return NOTES[action_id]
+
+
+def _cerrar_rojos(prospect_id: object, accion: object, user: dict) -> None:
+    """Un botón acaba de cambiar a una persona: sus avisos rojos dejan de estar abiertos
+    (0055, `delivery/rojos.py`), estén en la tarjeta que estén -- se le deja de recordar
+    lo que ya atendió. Vale para los dos botones de una tarjeta y para las cuatro
+    acciones de una línea del resumen; cualquier otra acción no cierra nada.
+
+    Va después del cambio de estado y del apunte en el ledger, y no puede estropearlos:
+    `rojos.cerrar_de_persona` no lanza, y esta guarda es la segunda línea."""
+    try:
+        if accion in rojos.MOTIVOS_DE_BOTON:
+            por = user.get("id") if isinstance(user.get("id"), str) else None
+            rojos.cerrar_de_persona(prospect_id, accion, por)
+    except Exception as exc:  # noqa: BLE001 - el estado ya cambió, no se pierde por esto
+        logger.warning("acciones: no se pudieron cerrar los avisos rojos: %s", type(exc).__name__)
+
+
+def _en_canal_privado(channel: object) -> bool:
+    """Si el clic viene del canal privado de los mensajes directos (`canal_dms`). Ante
+    un fallo, sí: lo que no se sabe si es privado se trata como privado."""
+    try:
+        privado = destinos.dms()
+    except Exception:
+        logger.exception("acciones: no se pudo leer el canal privado; el clic se da por privado")
+        return True
+    return privado is not None and isinstance(channel, str) and channel.strip().upper() == privado
 
 
 def _quitar_prioridad(blocks: list) -> None:
@@ -587,6 +617,8 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
         and person["state"] == "descartado"
     ):
         logger.info("acciones: contactado ignorado, %s ya está descartado", linea.prospect_id)
+        # Descartado por otro camino: si le quedaba algún aviso rojo abierto, ya no.
+        rojos.cerrar_de_persona(linea.prospect_id, rojos.DESCARTADO)
         if repintable:
             _cerrar_linea(channel, message["ts"], action["block_id"], YA_DESCARTADO, user)
             _repintar_lineas(channel, message)
@@ -604,8 +636,13 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     }
     if marcada:
         registro["conversacion"] = marcada
+    if (linea.conversacion or "").startswith("dm:") or _en_canal_privado(channel):
+        # Sale de sus mensajes directos, o se pulsó dentro del canal privado: lo que
+        # se cuente de este clic fuera de ahí (`rojos.historial`) no lo incluye.
+        registro["privado"] = True
     ledger.record_action("boton_pulsado", registro, prospect_id=linea.prospect_id)
     logger.info("acciones: %s desde el resumen sobre %s", accion, action.get("block_id"))
+    _cerrar_rojos(linea.prospect_id, accion, user)
 
     if not repintable:
         # Sin el mensaje no hay nada que repintar; lo hecho, hecho está.
@@ -624,9 +661,25 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     for cerrada in dict.fromkeys(cerradas):
         _cerrar_linea(channel, message["ts"], cerrada, accion, user)
     _repintar_lineas(channel, message)
+    # -- resultado del contacto (0055, `delivery/resultado_contacto.py`) --
+    if accion == acciones_linea.CONTACTADO:
+        # El hilo que pregunta cómo fue, bajo este mismo mensaje. No lanza.
+        resultado_contacto.tras_contactado(
+            linea.prospect_id,
+            channel,
+            message,
+            user,
+            de_dms=(linea.conversacion or "").startswith("dm:"),
+        )
 
 
 def _handle(payload: dict, settings: Settings) -> None:
+    # -- resultado del contacto (0055): el envío de la ventana de "Add a note". No trae
+    # ni botón ni canal: el canal es el de la fila que nombra, y se comprueba igual.
+    if resultado_contacto.es_nota_enviada(payload):
+        resultado_contacto.guardar_nota(payload, lambda canal: _channel_allowed(canal, settings))
+        return
+
     actions = payload.get("actions") or []
     if not actions:
         return
@@ -640,8 +693,19 @@ def _handle(payload: dict, settings: Settings) -> None:
         logger.warning("acciones: canal no reconocido: %r", channel)
         return
 
+    # -- resultado del contacto (0055): los botones del hilo que pregunta cómo fue.
+    if isinstance(action_id, str) and action_id.startswith(resultado_contacto.PREFIJO):
+        resultado_contacto.manejar_clic(payload, action, channel)
+        return
+
     if action_id == acciones_linea.ACTION_ID:
         _handle_linea(payload, action, channel)
+        return
+
+    if action_id == recordatorios_rojos.ACTION_ID:
+        # "Remind me later" en el recordatorio de un aviso rojo (0055): pospone sin
+        # cerrar. Valida el aviso por su cuenta y no lanza.
+        recordatorios_rojos.atender_boton(payload, action, channel)
         return
 
     if action_id not in NEW_STATE and action_id != "investigar_mas":
@@ -668,12 +732,13 @@ def _handle(payload: dict, settings: Settings) -> None:
 
     note = _apply_action(action_id, person)
 
-    ledger.record_action(
-        "boton_pulsado",
-        {"accion": action_id, "usuario": username, "usuario_id": user.get("id")},
-        prospect_id=prospect_id,
-    )
+    registro = {"accion": action_id, "usuario": username, "usuario_id": user.get("id")}
+    if _en_canal_privado(channel):
+        # Pulsado dentro del canal privado de los mensajes directos: como en una línea.
+        registro["privado"] = True
+    ledger.record_action("boton_pulsado", registro, prospect_id=prospect_id)
     logger.info("acciones: %s sobre %s", action_id, prospect_id)
+    _cerrar_rojos(prospect_id, action_id, user)
 
     note_text = f"{note} · by {_mention(user)}"
     message = payload.get("message")
@@ -684,6 +749,10 @@ def _handle(payload: dict, settings: Settings) -> None:
         block_id=action.get("block_id"),
         person=person,
     )
+    # -- resultado del contacto (0055, `delivery/resultado_contacto.py`) --
+    if action_id == "contactado":
+        # El hilo que pregunta cómo fue, bajo esta misma tarjeta. No lanza.
+        resultado_contacto.tras_contactado(prospect_id, channel, message, user)
 
 
 @app.post("/slack/acciones")
