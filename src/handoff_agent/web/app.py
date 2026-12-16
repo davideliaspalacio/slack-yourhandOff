@@ -58,6 +58,7 @@ from ..delivery import (
     card,
     destinos,
     prioridad,
+    recordatorios_rojos,
     rojos,
     seguimiento_canal,
     slack_writer,
@@ -662,6 +663,12 @@ def _handle(payload: dict, settings: Settings) -> None:
 
     if action_id == acciones_linea.ACTION_ID:
         _handle_linea(payload, action, channel)
+        return
+
+    if action_id == recordatorios_rojos.ACTION_ID:
+        # "Remind me later" en el recordatorio de un aviso rojo (0055): pospone sin
+        # cerrar. Valida el aviso por su cuenta y no lanza.
+        recordatorios_rojos.atender_boton(payload, action, channel)
         return
 
     if action_id not in NEW_STATE and action_id != "investigar_mas":

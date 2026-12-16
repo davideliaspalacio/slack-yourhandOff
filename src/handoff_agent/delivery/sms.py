@@ -186,3 +186,101 @@ def maybe_send(
         "twilio_sms", settings.price_twilio_per_sms, "SMS de señal alta", prospect_id
     )
     return True
+
+
+# ---------------------------------------------------------------------------------
+# El SMS de un aviso rojo que nadie ha tocado (0055, `recordatorios_rojos.py`)
+# ---------------------------------------------------------------------------------
+
+
+def escalado_disponible(now: datetime | None = None) -> bool:
+    """Si ahora mismo podría salir un SMS de escalado: Twilio configurado, dentro del
+    horario del SMS y con sitio en el tope diario. Quien escala lo pregunta ANTES de
+    gastar el escalado de un aviso, para no gastarlo en un SMS que no iba a salir.
+    Nunca lanza: ante la duda, no."""
+    try:
+        now = now or datetime.now(tz=ZoneInfo("UTC"))
+        return (
+            _configured(load_settings())
+            and _within_hours(now)
+            and _sent_today(now) < db_config.value("sms_por_dia", 3)
+        )
+    except Exception:
+        logger.exception("sms: no se pudo saber si cabe un SMS de escalado; no se manda")
+        return False
+
+
+def enviar_escalado(aviso: dict, lleva: str, now: datetime | None = None) -> bool:
+    """El SMS a AG de un aviso rojo que sigue abierto pasado el plazo de escalado.
+
+    `aviso` es una fila de `rojos.abiertos` con ficha; `lleva`, cuánto lleva abierto
+    ("4 hours"). Los mismos frenos que `maybe_send`: kill switch, tope mensual, horario
+    del SMS y tope diario (cuenta en el mismo `sms_por_dia`: queda apuntado en
+    `deliveries`). Lo que NO aplica es el plazo de un SMS por persona: este SMS existe
+    precisamente para insistir sobre alguien de quien ya se avisó, y quien llama ya
+    garantiza uno solo por aviso (`rojos.reservar_escalado`).
+
+    Un aviso que sale de los mensajes directos de AG NO tiene SMS: lo suyo solo puede
+    verse en su canal privado, y un SMS no lo es. Devuelve si salió."""
+    if aviso.get("de_dms") or not aviso.get("prospect_id"):
+        return False
+    try:
+        guards.check_kill_switch()
+        guards.check_monthly_budget()
+    except (guards.KillSwitchActive, guards.MonthlyBudgetExceeded) as exc:
+        logger.warning("sms de escalado detenido: %s", exc)
+        return False
+
+    prospect_id = aviso["prospect_id"]
+    settings = load_settings()
+    if not _configured(settings):
+        return False
+    person = db.fetch_one("select * from prospects where id = %s", (prospect_id,))
+    if person is None or person["state"] == "descartado":
+        # Contactado sí: un lead caliente ya lo está cuando su aviso sale rojo.
+        return False
+    now = now or datetime.now(tz=ZoneInfo("UTC"))
+    if not _within_hours(now):
+        logger.info("sms de escalado fuera de horario, se omite")
+        return False
+    if _sent_today(now) >= db_config.value("sms_por_dia", 3):
+        logger.info("sms de escalado: tope diario alcanzado")
+        return False
+
+    body = (
+        f"Still open after {_short(str(lleva), 20)}: "
+        f"{_short(person['full_name'] or person['slack_user_id'], NAME_CHARS)}"
+    )
+    if person["company_name"]:
+        body += f" ({_short(person['company_name'], COMPANY_CHARS)})"
+    link = None
+    if aviso.get("channel_id") and aviso.get("message_ts"):
+        try:
+            link = slack_writer.card_permalink(aviso["channel_id"], aviso["message_ts"])
+        except slack_writer.SlackWriteRefused:
+            logger.warning("no se pudo pedir el permalink: falta el token del bot de Handoff")
+    if link:
+        body += f" {link}"
+
+    try:
+        sid = _send(settings.twilio_to, body)
+    except Exception as exc:  # noqa: BLE001 - un SMS caído no tumba el pipeline
+        # Solo el tipo de excepción, como en `maybe_send`: el error de Twilio puede
+        # traer el número de destino o el cuerpo.
+        logger.error("no se pudo enviar el SMS de escalado (%s)", type(exc).__name__)
+        ledger.record_action(
+            "sms_fallido",
+            {"motivo": type(exc).__name__, "origen": "rojo_escalado"},
+            prospect_id=prospect_id,
+        )
+        return False
+
+    db.execute(
+        "insert into deliveries (prospect_id, kind, band, external_id, detail) "
+        "values (%s, 'sms', 'alta', %s, %s::jsonb)",
+        (prospect_id, sid, '{"origen": "rojo_escalado"}'),
+    )
+    ledger.record_cost_event(
+        "twilio_sms", settings.price_twilio_per_sms, "SMS de aviso rojo sin atender", prospect_id
+    )
+    return True
