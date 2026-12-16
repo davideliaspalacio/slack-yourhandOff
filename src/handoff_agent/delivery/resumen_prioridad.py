@@ -105,6 +105,7 @@ from . import (
     destinos,
     enlace_app,
     prioridad,
+    recordatorios_rojos,
     seguimiento,
     seguimiento_canal,
     slack_writer,
@@ -516,10 +517,55 @@ def pendientes(now: datetime | None = None, reader=None) -> list[Item]:
             items += fuente()
         except Exception:
             logger.exception("resumen: la fuente %s falló; sale sin ella", nombre)
+    items = _marcar_rojos(items)
     return sorted(
         items,
         key=lambda i: (prioridad.orden(i.nivel), PESOS.get(i.tipo, len(PESOS)), i.desempate),
     )
+
+
+# Lo que lleva delante la línea de alguien con un aviso rojo al que ya no le queda
+# ningún recordatorio (0055): el agente dejó de insistir, y aquí sigue a la vista.
+MARCA_ROJO_ABIERTO = "🔴 _red, still open_"
+
+
+def _persona_de(item: Item) -> str | None:
+    """La ficha de una línea: la de su caso, o la que lleva su menú."""
+    if item.caso is not None and item.caso.prospect_id:
+        return str(item.caso.prospect_id)
+    leida = acciones_linea.leer_block_id(item.menu.block_id) if item.menu else None
+    return leida.prospect_id if leida else None
+
+
+def _con_marca_roja(linea: str) -> str:
+    if not linea.startswith("• "):
+        return linea
+    return f"• {MARCA_ROJO_ABIERTO} · {linea[2:]}"
+
+
+def _marcar_rojos(items: list[Item]) -> list[Item]:
+    """Marca "red, still open" las líneas de quien tiene un aviso rojo abierto que ya
+    agotó sus recordatorios (`recordatorios_rojos.sin_atender`; con los recordatorios
+    apagados no hay ninguno y esto no cambia nada).
+
+    Un aviso de canal marca las líneas que no salen de sus mensajes directos; uno de sus
+    mensajes directos, solo las que sí (`es_de_dms`), que con canal privado van aparte:
+    que alguien le escribió por privado no se insinúa en el canal principal. Solo añade
+    texto fijo a la línea: ni cambia su nivel, ni su orden, ni puede costar el resumen."""
+    try:
+        publicas, privadas = recordatorios_rojos.sin_atender()
+        if not publicas and not privadas:
+            return items
+        marcados = []
+        for item in items:
+            persona = _persona_de(item)
+            if persona and persona in (privadas if es_de_dms(item) else publicas):
+                item = replace(item, pintar=lambda pintar=item.pintar: _con_marca_roja(pintar()))
+            marcados.append(item)
+        return marcados
+    except Exception:
+        logger.exception("resumen: no se pudo marcar lo rojo sin atender; sale sin marca")
+        return items
 
 
 def agrupar(items: list[Item], tope: int) -> list[Grupo]:

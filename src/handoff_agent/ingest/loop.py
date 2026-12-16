@@ -32,8 +32,10 @@ from ..accounts import decisor, radar
 from ..crm import hubspot_evento, hubspot_sync
 from ..delivery import (
     aviso_lector,
+    cierre_dia_rojos,
     enlace_app,
     novedades,
+    recordatorios_rojos,
     reporte_contratando,
     resumen_evento,
     resumen_prioridad,
@@ -456,6 +458,28 @@ def _rojos_cierre() -> None:
         logger.info("avisos rojos: %d cerrado(s) sin botón", cerrados)
 
 
+def _rojos_recordatorios() -> None:
+    """Lo que sale de un aviso rojo que nadie ha tocado (0055): los recordatorios en su
+    hilo y el escalado (`recordatorios_rojos.py`), y el cierre del día
+    (`cierre_dia_rojos.py`). Va justo después de `_rojos_cierre`, que acaba de cerrar lo
+    que ya se atendió. Cada uno detrás de su interruptor, apagados de fábrica, y ninguno
+    lanza; estas guardas son la segunda línea, y una no se lleva a la otra."""
+    try:
+        mensajes = recordatorios_rojos.pasada()
+    except Exception:
+        logger.exception("avisos rojos: los recordatorios fallaron; se reintenta")
+    else:
+        if mensajes:
+            logger.info("avisos rojos: %d recordatorio(s) o escalado(s)", mensajes)
+    try:
+        lineas = cierre_dia_rojos.publicar()
+    except Exception:
+        logger.exception("avisos rojos: el cierre del día falló; se reintenta")
+        return
+    if lineas:
+        logger.info("avisos rojos: cierre del día con %d línea(s)", lineas)
+
+
 def _credencial_caducada(exc: SlackAuthFailed) -> None:
     """La alerta operativa de siempre, más un aviso en el Slack de Handoff (con
     el bot, que tiene otro token) para que se entere quien no mira el panel. El
@@ -549,6 +573,7 @@ def run_loop(
                 next_rastro = clock() + dms.MINUTOS_ENTRE_PASADAS * 60
                 _rastro_dms(reader)
                 _rojos_cierre()
+                _rojos_recordatorios()
                 _texto_dms(reader)
                 # Con el lector: los hilos, las menciones y la gente sin ficha (0038)
                 # se comprueban contra Slack antes de avisar. Solo lee.
