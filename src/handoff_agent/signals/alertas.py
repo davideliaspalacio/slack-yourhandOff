@@ -61,7 +61,7 @@ from zoneinfo import ZoneInfo
 
 from .. import db, db_config, guards, ledger
 from ..config import load_settings
-from ..delivery import alerta_card, prioridad, slack_writer
+from ..delivery import alerta_card, prioridad, rojos, slack_writer
 from . import ficha, procesar
 
 logger = logging.getLogger(__name__)
@@ -289,6 +289,8 @@ def _publicar_una(senal: dict, persona: dict | None, reader) -> bool:
         {"senal_id": senal["id"], "tipo": senal["tipo"], "canal": canal, "ts": ts},
         prospect_id,
     )
+    # Lo rojo queda apuntado para su seguimiento (0055). No lanza; solo apunta ACT NOW.
+    rojos.registrar(canal, ts, prioridad.PIDIERON, prospect_id, nivel=nivel)
     return True
 
 
@@ -457,6 +459,16 @@ def _publicar_hilo(grupo: list[dict], reader, ventana: datetime) -> bool | None:
             "ts": ts,
         },
     )
+    # Una fila por persona del hilo (0055): cada una se atiende por separado, y cada
+    # una con el nivel de SU señal, no con el del mensaje. No lanza.
+    for senal, persona in elegidas:
+        rojos.registrar(
+            canal,
+            ts,
+            prioridad.PIDIERON,
+            persona["id"] if persona else None,
+            nivel=_nivel([senal]),
+        )
     return True
 
 

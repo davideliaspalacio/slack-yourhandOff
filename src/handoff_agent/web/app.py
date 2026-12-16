@@ -58,6 +58,7 @@ from ..delivery import (
     card,
     destinos,
     prioridad,
+    rojos,
     seguimiento_canal,
     slack_writer,
 )
@@ -233,6 +234,22 @@ def _apply_action(action_id: str, person: dict) -> str:
         (NEW_STATE[action_id], person["id"]),
     )
     return NOTES[action_id]
+
+
+def _cerrar_rojos(prospect_id: object, accion: object, user: dict) -> None:
+    """Un botón acaba de cambiar a una persona: sus avisos rojos dejan de estar abiertos
+    (0055, `delivery/rojos.py`), estén en la tarjeta que estén -- se le deja de recordar
+    lo que ya atendió. Vale para los dos botones de una tarjeta y para las cuatro
+    acciones de una línea del resumen; cualquier otra acción no cierra nada.
+
+    Va después del cambio de estado y del apunte en el ledger, y no puede estropearlos:
+    `rojos.cerrar_de_persona` no lanza, y esta guarda es la segunda línea."""
+    try:
+        if accion in rojos.MOTIVOS_DE_BOTON:
+            por = user.get("id") if isinstance(user.get("id"), str) else None
+            rojos.cerrar_de_persona(prospect_id, accion, por)
+    except Exception as exc:  # noqa: BLE001 - el estado ya cambió, no se pierde por esto
+        logger.warning("acciones: no se pudieron cerrar los avisos rojos: %s", type(exc).__name__)
 
 
 def _quitar_prioridad(blocks: list) -> None:
@@ -587,6 +604,8 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
         and person["state"] == "descartado"
     ):
         logger.info("acciones: contactado ignorado, %s ya está descartado", linea.prospect_id)
+        # Descartado por otro camino: si le quedaba algún aviso rojo abierto, ya no.
+        rojos.cerrar_de_persona(linea.prospect_id, rojos.DESCARTADO)
         if repintable:
             _cerrar_linea(channel, message["ts"], action["block_id"], YA_DESCARTADO, user)
             _repintar_lineas(channel, message)
@@ -606,6 +625,7 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
         registro["conversacion"] = marcada
     ledger.record_action("boton_pulsado", registro, prospect_id=linea.prospect_id)
     logger.info("acciones: %s desde el resumen sobre %s", accion, action.get("block_id"))
+    _cerrar_rojos(linea.prospect_id, accion, user)
 
     if not repintable:
         # Sin el mensaje no hay nada que repintar; lo hecho, hecho está.
@@ -674,6 +694,7 @@ def _handle(payload: dict, settings: Settings) -> None:
         prospect_id=prospect_id,
     )
     logger.info("acciones: %s sobre %s", action_id, prospect_id)
+    _cerrar_rojos(prospect_id, action_id, user)
 
     note_text = f"{note} · by {_mention(user)}"
     message = payload.get("message")

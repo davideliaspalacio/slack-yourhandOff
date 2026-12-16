@@ -38,6 +38,7 @@ from ..delivery import (
     resumen_evento,
     resumen_prioridad,
     resumen_saludos,
+    rojos,
     seguimiento,
 )
 from ..research.worker import SYSTEM_STOPS
@@ -441,6 +442,20 @@ def _avisos_seguimiento(reader=None) -> None:
         logger.info("seguimiento: %d aviso(s) publicado(s)", avisos)
 
 
+def _rojos_cierre() -> None:
+    """El registro de avisos rojos (0055): cierra los que ya no esperan a nadie -- la
+    persona fue descartada por otro camino, él ya le escribió, o llevan demasiados días.
+    Va justo después del rastro de los DMs, que acaba de decir quién habló último. Solo
+    toca la base y `barrer` no lanza; esta guarda es la segunda línea."""
+    try:
+        cerrados = rojos.barrer()
+    except Exception:
+        logger.exception("avisos rojos: la pasada de cierre falló; se reintenta")
+        return
+    if cerrados:
+        logger.info("avisos rojos: %d cerrado(s) sin botón", cerrados)
+
+
 def _credencial_caducada(exc: SlackAuthFailed) -> None:
     """La alerta operativa de siempre, más un aviso en el Slack de Handoff (con
     el bot, que tiene otro token) para que se entere quien no mira el panel. El
@@ -533,6 +548,7 @@ def run_loop(
             if clock() >= next_rastro:
                 next_rastro = clock() + dms.MINUTOS_ENTRE_PASADAS * 60
                 _rastro_dms(reader)
+                _rojos_cierre()
                 _texto_dms(reader)
                 # Con el lector: los hilos, las menciones y la gente sin ficha (0038)
                 # se comprueban contra Slack antes de avisar. Solo lee.

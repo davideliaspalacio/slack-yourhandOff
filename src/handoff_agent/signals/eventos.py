@@ -56,7 +56,16 @@ from zoneinfo import ZoneInfo
 
 from .. import db, db_config, ledger
 from ..config import load_settings
-from ..delivery import card, destinos, enlace_app, linkedin, prioridad, saludo, slack_writer
+from ..delivery import (
+    card,
+    destinos,
+    enlace_app,
+    linkedin,
+    prioridad,
+    rojos,
+    saludo,
+    slack_writer,
+)
 from ..slack_client import SlackUnavailable
 from . import ficha, procesar
 
@@ -330,17 +339,21 @@ def _cita(fila: dict) -> str | None:
     return card.quote(cita) if cita else None
 
 
+def _nivel_mencion(fila: dict) -> str | None:
+    """Cuánto corre una mención (0039): de un lead caliente es "act now"; de cualquier
+    otro, "today". Lo decide `prioridad.py`."""
+    return prioridad.visible(
+        prioridad.nivel(prioridad.MENCION, caliente=prioridad.es_caliente(fila.get("prospect_id")))
+    )
+
+
 def _aviso_mencion(fila: dict, reader) -> tuple[list[dict], str]:
     """La mención: corta, porque lo único que hay que hacer es ir a contestar."""
     from .. import canales
 
     nombre, empresa = identidad(fila)
     canal = canales.etiqueta(fila["channel_id"], fila.get("canal_nombre"))
-    # Cuánto corre (0039): una mención de un lead caliente es "act now"; de cualquier
-    # otro, "today". Lo decide `prioridad.py`.
-    nivel = prioridad.visible(
-        prioridad.nivel(prioridad.MENCION, caliente=prioridad.es_caliente(fila.get("prospect_id")))
-    )
+    nivel = _nivel_mencion(fila)
     partes = [
         prioridad.cabecera(CABECERAS[MENCION], nivel),
         f"{quien(fila, nombre, empresa)} · in {canal}",
@@ -500,7 +513,22 @@ def _publicar_tipo(tipo: str, reader, ahora: datetime) -> int:
         )
         ledger.record_action(ACCION_PUBLICADO, {"tipo": tipo, "canal": fila["channel_id"]})
         publicados += 1
+        if tipo == MENCION:
+            # Lo rojo queda apuntado para su seguimiento (0055): una mención de un lead
+            # caliente. Una presentación nunca es roja. No lanza; solo apunta ACT NOW.
+            _registrar_rojo(fila, canal, ts)
     return publicados
+
+
+def _registrar_rojo(fila: dict, canal: str, ts: str) -> None:
+    """Apunta la mención en el registro de avisos rojos si salió como ACT NOW. Va
+    después de todo lo demás y no puede lanzar: el aviso ya está publicado y anotado."""
+    try:
+        nivel = _nivel_mencion(fila)
+    except Exception:
+        logger.exception("evento %s: no se pudo saber si era rojo", fila["id"])
+        return
+    rojos.registrar(canal, ts, prioridad.MENCION, fila.get("prospect_id"), nivel=nivel)
 
 
 def publicar_pendientes(reader, now: datetime | None = None) -> int:

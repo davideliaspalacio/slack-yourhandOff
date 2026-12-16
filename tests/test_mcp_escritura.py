@@ -527,6 +527,19 @@ def test_adjustable_settings_match_what_the_panel_lets_you_touch(equipo):
     }
     # Y la hora del resumen de cada noche de las listas de evento (0049), por lo mismo.
     solo_panel |= {"resumen_evento_hora"}
+    # Y los plazos y las horas del seguimiento de lo rojo (0055), por lo mismo: se cambian
+    # en Settings, sin reescribir `mcp_ajustar_umbral`.
+    solo_panel |= {
+        "rojos_caducan_dias",
+        "rojos_hora_inicio",
+        "rojos_hora_fin",
+        "rojos_posponer_minutos",
+        "rojos_escalar_horas",
+        "resultado_espera_dias",
+        "rojos_cierre_dia_hora",
+        "rojos_marcador_dia",
+        "rojos_marcador_hora",
+    }
     assert propios <= del_panel
     assert solo_panel <= del_panel
     assert set(mcp_escritura.UMBRALES) == del_panel - propios - solo_panel
