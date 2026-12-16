@@ -59,6 +59,7 @@ from ..delivery import (
     destinos,
     prioridad,
     recordatorios_rojos,
+    resultado_contacto,
     rojos,
     seguimiento_canal,
     slack_writer,
@@ -645,9 +646,25 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     for cerrada in dict.fromkeys(cerradas):
         _cerrar_linea(channel, message["ts"], cerrada, accion, user)
     _repintar_lineas(channel, message)
+    # -- resultado del contacto (0055, `delivery/resultado_contacto.py`) --
+    if accion == acciones_linea.CONTACTADO:
+        # El hilo que pregunta cómo fue, bajo este mismo mensaje. No lanza.
+        resultado_contacto.tras_contactado(
+            linea.prospect_id,
+            channel,
+            message,
+            user,
+            de_dms=(linea.conversacion or "").startswith("dm:"),
+        )
 
 
 def _handle(payload: dict, settings: Settings) -> None:
+    # -- resultado del contacto (0055): el envío de la ventana de "Add a note". No trae
+    # ni botón ni canal: el canal es el de la fila que nombra, y se comprueba igual.
+    if resultado_contacto.es_nota_enviada(payload):
+        resultado_contacto.guardar_nota(payload, lambda canal: _channel_allowed(canal, settings))
+        return
+
     actions = payload.get("actions") or []
     if not actions:
         return
@@ -659,6 +676,11 @@ def _handle(payload: dict, settings: Settings) -> None:
     channel = (payload.get("channel") or {}).get("id")
     if not _channel_allowed(channel, settings):
         logger.warning("acciones: canal no reconocido: %r", channel)
+        return
+
+    # -- resultado del contacto (0055): los botones del hilo que pregunta cómo fue.
+    if isinstance(action_id, str) and action_id.startswith(resultado_contacto.PREFIJO):
+        resultado_contacto.manejar_clic(payload, action, channel)
         return
 
     if action_id == acciones_linea.ACTION_ID:
@@ -712,6 +734,10 @@ def _handle(payload: dict, settings: Settings) -> None:
         block_id=action.get("block_id"),
         person=person,
     )
+    # -- resultado del contacto (0055, `delivery/resultado_contacto.py`) --
+    if action_id == "contactado":
+        # El hilo que pregunta cómo fue, bajo esta misma tarjeta. No lanza.
+        resultado_contacto.tras_contactado(prospect_id, channel, message, user)
 
 
 @app.post("/slack/acciones")

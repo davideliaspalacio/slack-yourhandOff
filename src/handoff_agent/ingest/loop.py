@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 
 from .. import canales, estado_lector, guards, ops_alerts
 from ..accounts import decisor, radar
-from ..crm import hubspot_evento, hubspot_sync
+from ..crm import hubspot_evento, hubspot_resultado, hubspot_sync
 from ..delivery import (
     aviso_lector,
     cierre_dia_rojos,
@@ -37,6 +37,7 @@ from ..delivery import (
     novedades,
     recordatorios_rojos,
     reporte_contratando,
+    resultado_contacto,
     resumen_evento,
     resumen_prioridad,
     resumen_saludos,
@@ -207,6 +208,26 @@ def _hubspot_evento() -> None:
         return
     if sincronizadas:
         logger.info("hubspot de eventos: %d persona(s) al día en el CRM", sincronizadas)
+
+
+def _resultados_contacto() -> None:
+    """Cómo acabó cada contacto (0055): recuerda los "Waiting on their reply" que no se
+    mueven (delivery/resultado_contacto.py) y lleva a HubSpot los resultados que ya se
+    dijeron (crm/hubspot_resultado.py). En cada vuelta: sin nada pendiente son dos
+    consultas a la base. Las dos gestionan por dentro sus interruptores y frenos y no
+    lanzan; esta guarda es la segunda línea, y el fallo de una no se lleva a la otra."""
+    try:
+        recordados = resultado_contacto.seguir_esperas()
+        if recordados:
+            logger.info("resultados: %d recordatorio(s) de espera publicado(s)", recordados)
+    except Exception:
+        logger.exception("resultados: la pasada de esperas falló; se reintenta")
+    try:
+        escritos = hubspot_resultado.escribir_pendientes()
+        if escritos:
+            logger.info("resultados: %d resultado(s) escrito(s) en HubSpot", escritos)
+    except Exception:
+        logger.exception("resultados: la escritura en HubSpot falló; se reintenta")
 
 
 def _rastro_dms(reader) -> None:
@@ -590,6 +611,7 @@ def run_loop(
             _miembros_nuevos(reader)
             _listas_evento(reader)
             _hubspot_evento()
+            _resultados_contacto()
             if clock() >= next_hubspot:
                 next_hubspot = clock() + MINUTOS_ENTRE_PASADAS_HUBSPOT * 60
                 _hubspot()
