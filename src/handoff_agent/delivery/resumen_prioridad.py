@@ -102,6 +102,7 @@ from . import (
     alerta_card,
     aviso_lector,
     bands,
+    cierre_dia_rojos,
     destinos,
     enlace_app,
     prioridad,
@@ -179,6 +180,9 @@ class Item:
     caso: seguimiento.Caso | None = field(default=None, compare=False)
     # Lo que se puede hacer con esta línea desde Slack (0052). None = solo texto.
     menu: acciones_linea.Menu | None = field(default=None, compare=False)
+    # La línea sale de sus mensajes directos sin ser un caso del seguimiento (un aviso
+    # rojo `de_dms` que agotó sus recordatorios): solo puede ir al canal privado.
+    privado: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -517,7 +521,7 @@ def pendientes(now: datetime | None = None, reader=None) -> list[Item]:
             items += fuente()
         except Exception:
             logger.exception("resumen: la fuente %s falló; sale sin ella", nombre)
-    items = _marcar_rojos(items)
+    items = _marcar_rojos(items, ahora)
     return sorted(
         items,
         key=lambda i: (prioridad.orden(i.nivel), PESOS.get(i.tipo, len(PESOS)), i.desempate),
@@ -543,25 +547,61 @@ def _con_marca_roja(linea: str) -> str:
     return f"• {MARCA_ROJO_ABIERTO} · {linea[2:]}"
 
 
-def _marcar_rojos(items: list[Item]) -> list[Item]:
-    """Marca "red, still open" las líneas de quien tiene un aviso rojo abierto que ya
-    agotó sus recordatorios (`recordatorios_rojos.sin_atender`; con los recordatorios
-    apagados no hay ninguno y esto no cambia nada).
+def _linea_roja(aviso: dict, ahora: datetime) -> str:
+    """La línea de un aviso rojo abierto que el resumen no traía por ninguna otra
+    fuente, con la misma forma que en el cierre del día (nombre, tipo, cuánto lleva y el
+    enlace al aviso; nada del texto de ningún mensaje)."""
+    return _con_marca_roja(
+        cierre_dia_rojos.linea({**aviso, "clase": cierre_dia_rojos.ABIERTO}, ahora)
+    )
 
-    Un aviso de canal marca las líneas que no salen de sus mensajes directos; uno de sus
-    mensajes directos, solo las que sí (`es_de_dms`), que con canal privado van aparte:
-    que alguien le escribió por privado no se insinúa en el canal principal. Solo añade
-    texto fijo a la línea: ni cambia su nivel, ni su orden, ni puede costar el resumen."""
+
+def _marcar_rojos(items: list[Item], ahora: datetime | None = None) -> list[Item]:
+    """Marca "red, still open" las líneas de quien tiene un aviso rojo abierto que ya
+    agotó sus recordatorios (`recordatorios_rojos.filas_sin_atender`; con los
+    recordatorios apagados no hay ninguno y esto no cambia nada), y AÑADE una línea por
+    cada persona así que el resumen no traía: las fuentes de siempre dejan fuera a quien
+    ya está `contactado` o es `cliente`, que es justo quien vuelve en un reaviso, y el
+    último recordatorio promete que el aviso sigue aquí.
+
+    Un aviso de canal marca (o añade) líneas que no salen de sus mensajes directos; uno
+    de sus mensajes directos, solo las que sí (`es_de_dms`), que con canal privado van
+    aparte: que alguien le escribió por privado no se insinúa en el canal principal. Y
+    sin canal privado un aviso así no llega aquí (`filas_sin_atender` solo trae los que
+    viven en él). A lo que ya había solo le añade texto fijo: ni cambia su nivel, ni su
+    orden, ni puede costar el resumen."""
     try:
-        publicas, privadas = recordatorios_rojos.sin_atender()
-        if not publicas and not privadas:
+        momento = ahora or datetime.now(UTC)
+        avisos = recordatorios_rojos.filas_sin_atender(momento)
+        if not avisos:
             return items
+        publicas = {a["prospect_id"] for a in avisos if not a["de_dms"]}
+        privadas = {a["prospect_id"] for a in avisos if a["de_dms"]}
         marcados = []
+        vistas: set[tuple[str, bool]] = set()
         for item in items:
             persona = _persona_de(item)
-            if persona and persona in (privadas if es_de_dms(item) else publicas):
+            privado = es_de_dms(item)
+            if persona and persona in (privadas if privado else publicas):
                 item = replace(item, pintar=lambda pintar=item.pintar: _con_marca_roja(pintar()))
+                vistas.add((persona, privado))
             marcados.append(item)
+        for aviso in avisos:
+            clave = (aviso["prospect_id"], bool(aviso["de_dms"]))
+            if clave in vistas:
+                continue
+            vistas.add(clave)
+            marcados.append(
+                Item(
+                    nivel=prioridad.AHORA,
+                    tipo=aviso["tipo"],
+                    # Lo que más lleva abierto, primero.
+                    desempate=aviso["publicado_at"].timestamp(),
+                    pintar=lambda aviso=aviso: _linea_roja(aviso, momento),
+                    menu=acciones_linea.menu(aviso["prospect_id"]),
+                    privado=bool(aviso["de_dms"]),
+                )
+            )
         return marcados
     except Exception:
         logger.exception("resumen: no se pudo marcar lo rojo sin atender; sale sin marca")
@@ -713,7 +753,7 @@ def es_de_dms(item: Item) -> bool:
     """Si la línea sale de sus mensajes directos: un caso del seguimiento que no es de
     canal (le contestaron, no le contestan, alguien sin ficha le escribió, o marcó
     contactado y no hay conversación). Las menciones y los hilos son de canales."""
-    return item.caso is not None and item.caso.canal is None
+    return item.privado or (item.caso is not None and item.caso.canal is None)
 
 
 def _repartir(grupos: list[Grupo], items: list[Item]) -> tuple[list[Grupo], list[Grupo]]:

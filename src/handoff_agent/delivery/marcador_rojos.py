@@ -30,11 +30,15 @@ Todo sale de `avisos_rojos` (una fila por aviso y persona) y `resultados_contact
   mediana y la más lenta. Un "Discard" es una respuesta (hizo algo con el aviso); una
   persona descartada por otro camino o un aviso caducado no lo son.
 - **Contacted / already replied / not qualified or discarded**: cómo se atendieron
-  (`cierre_motivo`). Las tres suman lo atendido.
+  (`cierre_motivo`). Las tres suman lo atendido. Un aviso que el sistema cerró al verle
+  contestar y sobre cuya persona después se pulsó "Contacted" cuenta como "Contacted":
+  es lo que él dijo que pasó.
 - **Calls booked / waiting on their reply / not a fit / no outcome yet**: de los
-  "Contacted", el ÚLTIMO resultado dicho en un hilo enlazado a ese aviso
-  (`resultados_contacto.aviso_rojo_id`). Las cuatro suman los "Contacted". Un resultado
-  sin aviso rojo, o enlazado a un aviso de otra semana, no cuenta aquí.
+  "Contacted", el ÚLTIMO resultado dicho en el hilo de ese contacto. Qué contacto es
+  el de cada aviso lo dice `rojos.SQL_CONTACTO_DEL_AVISO` (por persona y por fechas):
+  un "Contacted" cierra todos los avisos abiertos de la persona y su resultado vale
+  para todos. Las cuatro suman los "Contacted". Un resultado sin aviso rojo, o de un
+  aviso de otra semana, no cuenta aquí.
 - **Still open** y **expired or dropped**: lo que nadie atendió. Con lo atendido suman
   lo que salió.
 
@@ -88,22 +92,27 @@ MAX_INTENTOS = 3
 
 # Una fila por aviso rojo de la semana, tal como estaba en `corte`: un cierre posterior
 # a `corte` todavía no había pasado, y un resultado dicho después tampoco. De cada aviso,
-# el último resultado dicho en un hilo enlazado a él.
-_SQL_SEMANA = """
+# si hubo un "Contacted" que le corresponde (`rojos.SQL_CONTACTO_DEL_AVISO`) y el último
+# resultado dicho en esos hilos.
+_SQL_SEMANA = f"""
 select a.de_dms, a.reaviso, a.publicado_at,
        case when a.cerrado_at <= %(corte)s then a.estado else 'abierto' end as estado,
        case when a.cerrado_at <= %(corte)s then a.cierre_motivo end as cierre_motivo,
        case when a.cerrado_at <= %(corte)s then a.cerrado_at end as cerrado_at,
-       r.resultado
+       coalesce(r.contactado, false) as contactado, r.resultado
   from avisos_rojos a
   left join lateral (
-        select x.resultado
+        select true as contactado,
+               (array_agg(x.resultado
+                          order by coalesce(x.resultado_at, x.actualizado_at) desc,
+                                   x.created_at desc, x.id)
+                  filter (where x.resultado is not null
+                            and coalesce(x.resultado_at, x.actualizado_at) <= %(corte)s)
+               )[1] as resultado
           from resultados_contacto x
-         where x.aviso_rojo_id = a.id
-           and x.resultado is not null
-           and coalesce(x.resultado_at, x.actualizado_at) <= %(corte)s
-         order by coalesce(x.resultado_at, x.actualizado_at) desc, x.created_at desc, x.id
-         limit 1
+         where {rojos.SQL_CONTACTO_DEL_AVISO}
+           and x.contactado_at <= %(corte)s
+        having count(*) > 0
        ) r on true
  where a.publicado_at >= %(desde)s
    and a.publicado_at < %(hasta)s
@@ -197,7 +206,9 @@ def contar(semana: date, corte: datetime) -> Cuentas:
         c["atendidos"] += 1
         segundos.append(max(0.0, (fila["cerrado_at"] - fila["publicado_at"]).total_seconds()))
         motivo = fila["cierre_motivo"]
-        if motivo == rojos.CONTACTADO:
+        if motivo == rojos.CONTACTADO or (
+            fila["contactado"] and motivo in rojos.MOTIVOS_CON_CONTACTO
+        ):
             c["contactados"] += 1
             clave = {
                 rojos.LLAMADA_AGENDADA: "llamadas",

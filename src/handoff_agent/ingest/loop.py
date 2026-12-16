@@ -499,13 +499,20 @@ def _avisos_seguimiento(reader=None) -> None:
         logger.info("seguimiento: %d aviso(s) publicado(s)", avisos)
 
 
-def _rojos_cierre() -> None:
+def _rojos_cierre(reader=None) -> None:
     """El registro de avisos rojos (0055): cierra los que ya no esperan a nadie -- la
-    persona fue descartada por otro camino, él ya le escribió, o llevan demasiados días.
-    Va justo después del rastro de los DMs, que acaba de decir quién habló último. Solo
+    persona fue descartada o contactada por otro camino, él ya le escribió o le contestó
+    en el club, o llevan demasiados días. Va justo después del rastro de los DMs, que
+    acaba de decir quién habló último. Del lector solo se usa quién es él (su id en el
+    club), para reconocer sus respuestas ya guardadas; sin él, esa regla no corre. Solo
     toca la base y `barrer` no lanza; esta guarda es la segunda línea."""
     try:
-        cerrados = rojos.barrer()
+        dueno = reader.owner_id() if reader is not None else None
+    except Exception:
+        logger.exception("avisos rojos: no se pudo saber quién es el dueño; se cierra sin eso")
+        dueno = None
+    try:
+        cerrados = rojos.barrer(dueno=dueno)
     except Exception:
         logger.exception("avisos rojos: la pasada de cierre falló; se reintenta")
         return
@@ -513,16 +520,17 @@ def _rojos_cierre() -> None:
         logger.info("avisos rojos: %d cerrado(s) sin botón", cerrados)
 
 
-def _rojos_recordatorios() -> None:
+def _rojos_recordatorios(reader=None) -> None:
     """Lo que sale de un aviso rojo que nadie ha tocado (0055): los recordatorios en su
     hilo y el escalado (`recordatorios_rojos.py`), y el cierre del día
     (`cierre_dia_rojos.py`). Va al final de la pasada del rastro: detrás de
     `_rojos_cierre` y de `_avisos_seguimiento`, que acaban de cerrar lo que ya se
     atendió, y detrás de los resúmenes de siempre, para no retrasarlos si Slack falla.
     Cada uno detrás de su interruptor, apagados de fábrica, y ninguno lanza; estas
-    guardas son la segunda línea, y una no se lleva a la otra."""
+    guardas son la segunda línea, y una no se lleva a la otra. El lector es solo para
+    LEER del club: antes de insistir se mira en vivo si él ya contestó."""
     try:
-        mensajes = recordatorios_rojos.pasada()
+        mensajes = recordatorios_rojos.pasada(reader=reader)
     except Exception:
         logger.exception("avisos rojos: los recordatorios fallaron; se reintenta")
     else:
@@ -629,7 +637,7 @@ def run_loop(
             if clock() >= next_rastro:
                 next_rastro = clock() + dms.MINUTOS_ENTRE_PASADAS * 60
                 _rastro_dms(reader)
-                _rojos_cierre()
+                _rojos_cierre(reader)
                 _texto_dms(reader)
                 # Con el lector: los hilos, las menciones y la gente sin ficha (0038)
                 # se comprueban contra Slack antes de avisar. Solo lee.
@@ -642,7 +650,7 @@ def run_loop(
                 # pasada: si Slack o la base fallan, sus reintentos no retrasan ni el
                 # resumen del día ni los avisos de seguimiento. Y los recordatorios salen
                 # cuando `_avisos_seguimiento` ya cerró lo que vio contestado en vivo.
-                _rojos_recordatorios()
+                _rojos_recordatorios(reader)
                 _marcador_rojos()
 
             _radar()

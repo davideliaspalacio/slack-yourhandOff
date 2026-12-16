@@ -20,7 +20,21 @@ Un aviso rojo (ACT NOW) salía, etiquetaba a AG y ahí se acababa. Con
    hilo a una segunda persona (`rojos_escalar_a`, vacío = a nadie) y, con
    `rojos_escalar_sms`, se le manda un SMS a AG (`sms.enviar_escalado`, con sus topes,
    su horario y su kill switch). Una vez por aviso cada cosa. Un "Remind me later" en
-   marcha lo aplaza: ese aviso ya lo ha visto alguien.
+   marcha lo aplaza: ese aviso ya lo ha visto alguien. Esas horas son de HORARIO DE
+   TRABAJO (`rojos.tras_horas_de_trabajo`) y nunca se escala a nadie antes de que AG
+   haya tenido al menos un recordatorio: a la segunda persona no se le dice "sin
+   respuesta" de algo que salió de madrugada y que él aún no ha podido ver.
+5. **Lo viejo no se anuncia** (`_vigente`): un aviso publicado ANTES de la última vez
+   que se tocó `rojos_recordatorios_activos` no recibe recordatorios ni escalado -- el
+   registro nace encendido y los recordatorios apagados, así que al encenderlos habría
+   días de avisos acumulados sonando a la vez --, y tampoco uno cuyo recordatorio lleva
+   más de `MAX_RETRASO_HORAS` de horario de trabajo de retraso (el worker, o el kill
+   switch, lo tuvieron parado). Esos pasan directos a "red, still open" en el resumen del día y siguen en
+   el cierre del día.
+6. **Antes de insistir se mira si ya contestó** (`_sin_contestar`): con el lector del
+   club delante, se pregunta a Slack en vivo (solo lectura) si AG ya respondió al
+   mensaje que causó el aviso -- también con una reacción --; si sí, el aviso se
+   cierra y no se le recuerda ni se escala.
 
 Lo que no puede pasar, y por qué no pasa:
 
@@ -46,9 +60,9 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
-from .. import guards, ledger
+from .. import db, guards, ledger
 from ..config import load_settings
-from . import prioridad, rojos, slack_writer, sms
+from . import prioridad, rojos, seguimiento_canal, slack_writer, sms
 from .card import COMPANY_CHARS, NAME_CHARS, _escape_and_cap
 
 logger = logging.getLogger(__name__)
@@ -69,6 +83,13 @@ ACCION_FALLIDO = "rojo_recordatorio_fallido"
 MAX_HILOS_POR_PASADA = 20
 # Cuántas personas se nombran en un recordatorio de un mensaje con varias.
 MAX_NOMBRES = 5
+# Con cuánto retraso sale todavía un recordatorio o un escalado, en horas de HORARIO DE
+# TRABAJO (la noche y el fin de semana no son retraso: lo que tocaba el viernes a última
+# hora sale el lunes a primera). Más allá, el worker (o el kill switch) estuvo parado y
+# eso ya no es un recordatorio: no sale.
+MAX_RETRASO_HORAS = 8
+# El interruptor cuya última vez tocado marca desde cuándo cuentan los avisos.
+INTERRUPTOR = "rojos_recordatorios_activos"
 
 NOTA_POSPUESTO = "⏰ Snoozed until {cuando}"
 NOTA_CERRADO = "✅ Already handled: no more reminders for this alert"
@@ -139,9 +160,42 @@ def siguiente(aviso: dict) -> datetime | None:
     return fin_de_pausa if toca is None else max(toca, fin_de_pausa)
 
 
-def agotado(aviso: dict) -> bool:
-    """Si a este aviso ya no le queda ningún recordatorio por salir."""
-    return siguiente(aviso) is None
+def marca() -> datetime | None:
+    """Desde cuándo cuentan los avisos: la última vez que se tocó el interruptor de los
+    recordatorios (`config.updated_at`, la regla de "lo viejo no se anuncia" de
+    `seguimiento_canal.desde_ts`). None si el interruptor no existe: sin marca no cuenta
+    nada. Lanza si la base falla."""
+    fila = db.fetch_one("select updated_at from config where key = %s", (INTERRUPTOR,))
+    return fila["updated_at"] if fila else None
+
+
+def _con_retraso(toca: datetime, ahora: datetime) -> bool:
+    """Si algo que tocaba en `toca` lleva ya más de `MAX_RETRASO_HORAS` de horario de
+    trabajo sin salir."""
+    if toca >= ahora - timedelta(hours=MAX_RETRASO_HORAS):
+        # Ni contando la noche como trabajo llega al tope: no hace falta mirar más.
+        return False
+    return rojos.tras_horas_de_trabajo(toca, MAX_RETRASO_HORAS) < ahora
+
+
+def _vigente(aviso: dict, ahora: datetime, desde: datetime | None) -> datetime | None:
+    """Cuándo toca el siguiente recordatorio de un aviso al que TODAVÍA se le recuerda;
+    None si ya no: se agotó su calendario, salió antes de `desde` (`marca`), o lo que le
+    toca lleva demasiado retraso (`_con_retraso`)."""
+    if desde is None or aviso["publicado_at"] < desde:
+        return None
+    toca = siguiente(aviso)
+    if toca is None or _con_retraso(toca, ahora):
+        return None
+    return toca
+
+
+def agotado(aviso: dict, ahora: datetime | None = None, desde: datetime | None = None) -> bool:
+    """Si a este aviso ya no le va a salir ningún recordatorio: se agotó su calendario
+    o, con `ahora` y `desde` (`marca`), se quedó fuera por viejo (`_vigente`)."""
+    if ahora is None:
+        return siguiente(aviso) is None
+    return _vigente(aviso, ahora, desde) is None
 
 
 def _es_ultimo(aviso: dict, ahora: datetime) -> bool:
@@ -280,13 +334,57 @@ def _soltar_pausa(aviso: dict) -> None:
         rojos.posponer(aviso["id"], aviso["ultimo_recordatorio_at"] or aviso["publicado_at"])
 
 
-def _recordar(grupo: list[dict], ahora: datetime) -> int:
+def _sin_contestar(avisos: list[dict], reader) -> list[dict]:
+    """Lo último antes de insistir: pregunta a Slack, en vivo, si AG ya contestó en el
+    club al mensaje que causó cada aviso (`seguimiento_canal.contestado`: escribió
+    después, o reaccionó). Los que sí se cierran (`respuesta_detectada`) y no se
+    devuelven. Solo LEE del club. Sin lector, sin origen conocido o ante cualquier duda
+    o fallo, el aviso se queda como estaba: sigue abierto y se le recuerda. No lanza."""
+    if reader is None or not avisos:
+        return avisos
+    try:
+        origenes = rojos.origenes(aviso["id"] for aviso in avisos)
+        if not origenes:
+            return avisos
+        dueno = reader.owner_id()
+    except Exception:
+        logger.exception("recordatorios: no se pudo comprobar en vivo; se recuerda igual")
+        return avisos
+    quedan = []
+    for aviso in avisos:
+        origen = origenes.get(aviso["id"])
+        contesto = False
+        if origen is not None:
+            try:
+                pendiente = seguimiento_canal.Pendiente(
+                    tipo=seguimiento_canal.MENCION if origen["suelta"] else seguimiento_canal.HILO,
+                    channel_id=origen["channel_id"],
+                    clave_ts=origen["clave_ts"],
+                    ts=origen["ts"],
+                    en_hilo=bool(origen["en_hilo"]),
+                )
+                contesto = seguimiento_canal.contestado(reader, dueno, pendiente) is True
+            except Exception:
+                logger.exception("recordatorios: la comprobación en vivo falló; se recuerda")
+        if contesto and rojos.cerrar_de_mensaje(
+            aviso["channel_id"],
+            aviso["message_ts"],
+            rojos.RESPUESTA_DETECTADA,
+            prospect_id=aviso["prospect_id"],
+        ):
+            continue
+        quedan.append(aviso)
+    return quedan
+
+
+def _recordar(grupo: list[dict], ahora: datetime, desde: datetime | None, reader=None) -> int:
     """Publica, si toca, el recordatorio de un mensaje. Devuelve 1 si salió."""
     vencidos = []
     for aviso in grupo:
-        toca = siguiente(aviso)
+        toca = _vigente(aviso, ahora, desde)
         if toca is not None and toca <= ahora and aviso["recordatorio_reservado_at"] is None:
             vencidos.append(aviso)
+    vencidos = _sin_contestar(vencidos, reader)
     reservados = [aviso for aviso in vencidos if rojos.reservar_recordatorio(aviso, ahora)]
     if not reservados:
         return 0
@@ -328,21 +426,40 @@ def _horas_de_escalado() -> int:
     return horas if horas >= 1 else rojos.DEFECTOS["rojos_escalar_horas"]  # type: ignore[return-value]
 
 
-def _escalar(grupo: list[dict], ahora: datetime) -> int:
+def _toca_escalar(aviso: dict, ahora: datetime, desde: datetime | None, horas: int) -> bool:
+    """Si a este aviso ya le toca el escalado. "Sin tocar" es: abierto, posterior a la
+    marca del interruptor, con al menos un recordatorio ya mandado en una pasada
+    ANTERIOR (`aviso` es la fila leída antes de recordar: nunca se escala en la misma
+    pasada que el primer recordatorio), cumplidas `horas` de horario de trabajo desde
+    que salió, sin demasiado retraso (`_con_retraso`) y sin un "Remind me later" en
+    marcha."""
+    if desde is None or aviso["publicado_at"] < desde or aviso["recordatorios"] < 1:
+        return False
+    if aviso["pospuesto_hasta"] is not None and aviso["pospuesto_hasta"] > ahora:
+        return False
+    toca = rojos.tras_horas_de_trabajo(aviso["publicado_at"], horas)
+    return toca <= ahora and not _con_retraso(toca, ahora)
+
+
+def _escalar(grupo: list[dict], ahora: datetime, desde: datetime | None, reader=None) -> int:
     """El escalado de un mensaje, si ya toca: etiqueta a la segunda persona en el hilo y,
     si está encendido, manda el SMS. Devuelve cuántas cosas salieron (0 a 2)."""
     a_quien = rojos.persona_a_escalar()
     con_sms = rojos.activo("rojos_escalar_sms")
     if a_quien is None and not con_sms:
         return 0
-    limite = ahora - timedelta(hours=_horas_de_escalado())
-    # "Sin tocar": abierto, pasado el plazo y sin un "Remind me later" en marcha.
+    horas = _horas_de_escalado()
     viejos = [
         aviso
         for aviso in grupo
-        if aviso["publicado_at"] <= limite
-        and (aviso["pospuesto_hasta"] is None or aviso["pospuesto_hasta"] <= ahora)
+        if _toca_escalar(aviso, ahora, desde, horas)
+        and (
+            (a_quien is not None and aviso["escalado_at"] is None)
+            or (con_sms and aviso["sms_at"] is None)
+        )
     ]
+    # Solo se pregunta a Slack por lo que de verdad iba a escalarse ahora.
+    viejos = _sin_contestar(viejos, reader)
     hechos = 0
     if a_quien is not None:
         mios = [
@@ -388,8 +505,8 @@ def _escalar(grupo: list[dict], ahora: datetime) -> int:
     return hechos
 
 
-def _pasada(ahora: datetime) -> int:
-    if not rojos.activo("rojos_recordatorios_activos"):
+def _pasada(ahora: datetime, reader=None) -> int:
+    if not rojos.activo(INTERRUPTOR):
         return 0
     if not rojos.en_horario(ahora):
         return 0
@@ -406,13 +523,16 @@ def _pasada(ahora: datetime) -> int:
 
     publicados = 0
     hilos = 0
+    desde = marca()
     sin_tiempo = rojos.plazo()
     for grupo in _por_mensaje([aviso for aviso in rojos.abiertos() if _con_hilo(aviso)]):
         if hilos >= MAX_HILOS_POR_PASADA:
             logger.warning("recordatorios: tope de hilos por pasada; el resto espera")
             break
         try:
-            salieron = _recordar(grupo, ahora) + _escalar(grupo, ahora)
+            salieron = _recordar(grupo, ahora, desde, reader) + _escalar(
+                grupo, ahora, desde, reader
+            )
         except Exception:
             # Un mensaje que falla no se lleva a los demás.
             logger.exception("recordatorios: un aviso falló; se sigue con los demás")
@@ -428,12 +548,13 @@ def _pasada(ahora: datetime) -> int:
     return publicados
 
 
-def pasada(ahora: datetime | None = None) -> int:
+def pasada(ahora: datetime | None = None, reader=None) -> int:
     """Una pasada: los recordatorios y los escalados que tocan ahora. Devuelve cuántos
-    mensajes salieron (hilo y SMS). Nunca lanza: no puede tumbar el bucle ni costar
-    ningún otro aviso."""
+    mensajes salieron (hilo y SMS). Con `reader` (el lector del club, solo para LEER)
+    se comprueba en vivo, antes de insistir, que AG no haya contestado ya. Nunca lanza:
+    no puede tumbar el bucle ni costar ningún otro aviso."""
     try:
-        return _pasada(ahora or datetime.now(UTC))
+        return _pasada(ahora or datetime.now(UTC), reader)
     except Exception:
         logger.exception("recordatorios: fallo inesperado; se reintenta en la pasada siguiente")
         return 0
@@ -492,7 +613,12 @@ def _atender(payload: dict, action: dict, canal: str, ahora: datetime) -> bool:
     message = payload.get("message")
     hilo = message.get("thread_ts") if isinstance(message, dict) else None
     if hilo is not None and hilo != aviso["message_ts"]:
-        return False
+        # Otro hilo solo vale si el mensaje pulsado es el último recordatorio de este
+        # aviso: la fila se mudó a un aviso más nuevo de la misma espera
+        # (`rojos.registrar`) y su recordatorio se quedó en el hilo de antes.
+        pulsado = message.get("ts") if isinstance(message, dict) else None
+        if not pulsado or pulsado != aviso["ultimo_recordatorio_ts"]:
+            return False
 
     user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
     abiertas = [
@@ -540,24 +666,35 @@ def atender_boton(payload: dict, action: dict, canal: str, ahora: datetime | Non
 # ---------------------------------------------------------------------------------
 
 
-def sin_atender() -> tuple[set[str], set[str]]:
-    """Las personas con un aviso rojo abierto al que ya no le queda ningún recordatorio:
-    `(las de avisos de canal, las de avisos de mensajes directos)`, por id de ficha. El
-    resumen del día marca sus líneas como "red, still open": las primeras en lo que va
-    al canal principal, las segundas solo en la parte privada.
-
-    Vacío con los recordatorios apagados. Un aviso `de_dms` sin hilo posible (su mensaje
-    no vive en el canal privado) no está en ninguna de las dos. Nunca lanza."""
-    publicas: set[str] = set()
-    privadas: set[str] = set()
+def filas_sin_atender(ahora: datetime | None = None) -> list[dict]:
+    """Los avisos rojos abiertos (filas de `rojos.abiertos`) a los que ya no les va a
+    salir ningún recordatorio: se agotó su calendario, o se quedaron fuera por viejos
+    (`_vigente`). Solo los que tienen ficha y admiten seguimiento en algún sitio: un
+    aviso `de_dms` cuyo mensaje no vive en el canal privado no está. Vacío con los
+    recordatorios apagados. Nunca lanza."""
     try:
-        if not rojos.activo("rojos_recordatorios_activos"):
-            return publicas, privadas
-        for aviso in rojos.abiertos():
-            if not aviso["prospect_id"] or not agotado(aviso) or not _con_hilo(aviso):
-                continue
-            (privadas if aviso["de_dms"] else publicas).add(aviso["prospect_id"])
+        if not rojos.activo(INTERRUPTOR):
+            return []
+        momento = ahora or datetime.now(UTC)
+        desde = marca()
+        return [
+            aviso
+            for aviso in rojos.abiertos()
+            if aviso["prospect_id"] and agotado(aviso, momento, desde) and _con_hilo(aviso)
+        ]
     except Exception:
         logger.exception("recordatorios: no se pudo leer lo rojo sin atender; sale sin marca")
-        return set(), set()
+        return []
+
+
+def sin_atender(ahora: datetime | None = None) -> tuple[set[str], set[str]]:
+    """Las personas con un aviso rojo abierto al que ya no le queda ningún recordatorio
+    (`filas_sin_atender`): `(las de avisos de canal, las de avisos de mensajes
+    directos)`, por id de ficha. El resumen del día marca sus líneas como "red, still
+    open": las primeras en lo que va al canal principal, las segundas solo en la parte
+    privada. Nunca lanza."""
+    publicas: set[str] = set()
+    privadas: set[str] = set()
+    for aviso in filas_sin_atender(ahora):
+        (privadas if aviso["de_dms"] else publicas).add(aviso["prospect_id"])
     return publicas, privadas

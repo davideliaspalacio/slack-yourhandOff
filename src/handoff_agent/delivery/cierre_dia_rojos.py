@@ -7,9 +7,15 @@ Founders Club) con lo rojo que se queda sin cerrar:
 
 - **"No action yet"**: los avisos que siguen abiertos en el registro (`rojos.abiertos`).
   Nadie pulsó nada y el sistema no ha visto que contestara.
-- **"Contacted, outcome not logged"**: los que se cerraron con "Contacted" y cuyo hilo
-  de "how did it go?" (`resultados_contacto`) sigue sin respuesta. Solo existen si ese
-  hilo llegó a publicarse, así que con `resultado_activo` apagado esta parte no sale.
+- **"Contacted, outcome not logged"**: los "Contacted" cuyo hilo de "how did it go?"
+  (`resultados_contacto`) sigue sin respuesta y que corresponden a un aviso rojo
+  (`rojos.SQL_CONTACTO_DEL_AVISO`): una línea por contacto, aunque cerrara varios
+  avisos, y también si el aviso lo había cerrado ya el sistema al verle contestar.
+  Solo existen si ese hilo llegó a publicarse, así que con `resultado_activo` apagado
+  esta parte no sale.
+
+Solo los días laborables (`rojos_dias_laborables`, 0059): un sábado no hay cierre del
+día, y lo que siga abierto el lunes sale en el del lunes.
 
 Lo que sale de los mensajes directos de AG es privado
 -----------------------------------------------------
@@ -81,22 +87,24 @@ SIN_RESULTADO = "sin_resultado"
 # Los "Contacted" cuyo hilo de resultado sigue sin respuesta. Solo los de un aviso rojo,
 # solo si la pregunta llegó a salir, y solo mientras el aviso no sea más viejo que lo
 # que dura abierto uno sin atender (`rojos_caducan_dias`).
-_SQL_SIN_RESULTADO = """
-select distinct on (a.id)
+# Una línea por contacto (`x`): si cerró varios avisos de la persona, el más reciente.
+_SQL_SIN_RESULTADO = f"""
+select distinct on (x.id)
        a.id::text as id, a.channel_id, a.message_ts, a.prospect_id::text as prospect_id,
-       a.tipo, a.de_dms as aviso_de_dms, (a.de_dms or r.de_dms) as de_dms,
-       a.publicado_at, a.recordatorios, r.contactado_at,
-       r.channel_id as hilo_channel_id, coalesce(r.hilo_ts, r.message_ts) as hilo_ts,
+       a.tipo, a.de_dms as aviso_de_dms, (a.de_dms or x.de_dms) as de_dms,
+       a.publicado_at, a.recordatorios, x.contactado_at,
+       x.channel_id as hilo_channel_id, coalesce(x.hilo_ts, x.message_ts) as hilo_ts,
        p.full_name, p.company_name, p.slack_user_id
-  from resultados_contacto r
-  join avisos_rojos a on a.id = r.aviso_rojo_id
-  join prospects p on p.id = r.prospect_id
- where r.resultado is null
-   and r.estado = 'publicado'
-   and a.cierre_motivo = 'contactado'
-   and r.contactado_at >= %(ahora)s - make_interval(days => %(dias)s)
+  from resultados_contacto x
+  join avisos_rojos a
+    on {rojos.SQL_CONTACTO_DEL_AVISO}
+   and a.estado = 'atendido' and a.cierre_motivo = any(%(motivos)s)
+  join prospects p on p.id = x.prospect_id
+ where x.resultado is null
+   and x.estado = 'publicado'
+   and x.contactado_at >= %(ahora)s - make_interval(days => %(dias)s)
    and p.state::text <> 'descartado'
- order by a.id, r.contactado_at desc
+ order by x.id, a.publicado_at desc, a.id
 """
 
 
@@ -129,7 +137,11 @@ def pendientes(ahora: datetime) -> list[dict]:
         {**fila, "clase": SIN_RESULTADO}
         for fila in db.fetch_all(
             _SQL_SIN_RESULTADO,
-            {"ahora": ahora, "dias": dias if dias >= 1 else rojos.DEFECTOS["rojos_caducan_dias"]},
+            {
+                "ahora": ahora,
+                "dias": dias if dias >= 1 else rojos.DEFECTOS["rojos_caducan_dias"],
+                "motivos": list(rojos.MOTIVOS_CON_CONTACTO),
+            },
         )
     ]
     sin_resultado.sort(key=lambda fila: fila["contactado_at"])
@@ -314,7 +326,7 @@ def _publicar(ahora: datetime) -> int:
     if not rojos.activo("rojos_cierre_dia_activo"):
         return 0
     local = ahora.astimezone(rojos.zona())
-    if local.hour < _hora():
+    if local.hour < _hora() or local.isoweekday() not in rojos.dias_laborables():
         return 0
     dia = local.date()
     if _decidido(dia):

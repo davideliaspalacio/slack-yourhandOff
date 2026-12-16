@@ -11,7 +11,9 @@ Qué decide, y por qué:
   lo decide `hubspot_sync`, con sus reglas (dominio confirmado, correo de trabajo). Esta
   pasada solo escribe si la persona ya tiene allí contacto o empresa. Si `hubspot_sync`
   decidió dejarla fuera, el resultado queda `omitido`; si aún no le tocó, espera, y a los
-  `DIAS_PENDIENTE` se da por `omitido`.
+  `DIAS_PENDIENTE` se da por `omitido` (y queda dicho en el ledger). Esos días solo
+  cuentan con HubSpot encendido: lo que se dijo mientras estaba apagado, o mientras su
+  token no valía, sigue pendiente y se escribe cuando vuelve.
 - **Un rato de gracia.** Elegir un resultado y añadir una nota es lo normal: no se escribe
   hasta que la fila lleva `MINUTOS_GRACIA` sin cambios, para que salga una nota y no dos.
   Un cambio posterior (de "Waiting on their reply" a "Call booked") es otra nota: en el
@@ -25,9 +27,9 @@ Qué decide, y por qué:
 - **Qué sale.** El resultado (una etiqueta nuestra de una lista cerrada), cuándo se marcó
   el contacto y la nota que escribió alguien de Handoff. Nunca nada de un mensaje, ni ids
   ni enlaces de Slack (`hubspot_sync._tiene_rastro_de_slack` corta la nota si los trae).
-  Y de un contacto que sale de los mensajes directos de AG (`de_dms`) va el resultado
-  pero NO la nota libre: lo que se escribe sobre una conversación privada se queda en su
-  hilo privado.
+  Y de un contacto que sale de los mensajes directos de AG (`de_dms`) no va NADA, ni el
+  resultado ni la nota: lo que sale de una conversación privada solo puede verse en el
+  canal privado, y el CRM lo lee todo el equipo. Esa fila queda `omitido`.
 
 Los frenos son los de siempre: `resultado_activo`, `hubspot_activo`, el kill switch, el
 tope del mes y, dentro del cliente (`tools/hubspot.py`), la llave, la pausa y el cupo
@@ -40,7 +42,7 @@ import html
 import logging
 from datetime import UTC, datetime
 
-from .. import db, db_config, guards
+from .. import db, db_config, guards, ledger
 from ..delivery import rojos
 from . import hubspot_sync
 
@@ -54,6 +56,7 @@ FILAS_POR_PASADA = 5
 # Cuántos días puede quedarse una fila pendiente (HubSpot apagado, o la persona aún no
 # está allí) antes de darla por omitida.
 DIAS_PENDIENTE = 7
+ACCION_CADUCADO = "hubspot_resultado_omitido"
 
 # Lo que no es culpa de la fila: no gasta intento y corta la pasada.
 PARADAS = (
@@ -98,12 +101,16 @@ def _fecha(momento: datetime | None) -> str | None:
 
 
 def texto_nota(fila: dict) -> str | None:
-    """El cuerpo (HTML) de la nota de HubSpot, o None si no hay nada que escribir."""
+    """El cuerpo (HTML) de la nota de HubSpot, o None si no hay nada que escribir. De un
+    contacto que sale de los mensajes directos de AG (`de_dms`) no hay nada que
+    escribir, nunca: ni su resultado ni su fecha salen del canal privado."""
+    if fila["de_dms"]:
+        return None
     lineas = []
     if fila["resultado"]:
         lineas.append(f"Outcome: {rojos.ETIQUETAS_RESULTADO[fila['resultado']]}")
     nota = (fila["nota"] or "").strip()
-    if nota and not fila["de_dms"] and not hubspot_sync._tiene_rastro_de_slack(nota):
+    if nota and not hubspot_sync._tiene_rastro_de_slack(nota):
         lineas.append(f"Note: {nota}")
     if not lineas:
         return None
@@ -115,11 +122,31 @@ def texto_nota(fila: dict) -> str | None:
 
 
 def _caducar(ahora: datetime) -> None:
-    db.execute(
-        "update resultados_contacto set hubspot_estado = 'omitido', actualizado_at = now() "
-        "where hubspot_estado = 'pendiente' and actualizado_at < %s - make_interval(days => %s)",
-        (ahora, DIAS_PENDIENTE),
+    """Da por omitido lo que lleva `DIAS_PENDIENTE` esperando a que la persona entre en
+    HubSpot. Solo eso: quien ya tiene allí contacto o empresa se puede escribir y no
+    caduca nunca (si no se escribió fue por un freno o un token caducado), y los días
+    cuentan desde que HubSpot está encendido (`config.updated_at` del interruptor), no
+    desde antes. Lo omitido queda en el ledger: solo cuántos."""
+    omitidos = db.execute(
+        """
+        update resultados_contacto r
+           set hubspot_estado = 'omitido', actualizado_at = now()
+          from prospects p
+         where p.id = r.prospect_id
+           and r.hubspot_estado = 'pendiente'
+           and r.actualizado_at < %(ahora)s - make_interval(days => %(dias)s)
+           and p.hubspot_contact_id is null and p.hubspot_company_id is null
+           and exists (select 1 from config c
+                        where c.key = %(clave)s
+                          and c.updated_at < %(ahora)s - make_interval(days => %(dias)s))
+        """,
+        {"ahora": ahora, "dias": DIAS_PENDIENTE, "clave": hubspot_sync.CLAVE_ACTIVO},
     )
+    if omitidos:
+        try:
+            ledger.record_action(ACCION_CADUCADO, {"filas": omitidos, "dias": DIAS_PENDIENTE})
+        except Exception:
+            logger.exception("hubspot resultado: no se pudo apuntar lo omitido en el ledger")
 
 
 def _pendientes(ahora: datetime) -> list[dict]:
@@ -228,9 +255,9 @@ def _escribir_una(cliente, fila: dict, ahora: datetime) -> bool | None:
 def _escribir(ahora: datetime) -> int:
     if not rojos.activo("resultado_activo"):
         return 0
-    _caducar(ahora)
     if db_config.value(hubspot_sync.CLAVE_ACTIVO, False) is not True:
         return 0
+    _caducar(ahora)
     try:
         guards.check_kill_switch()
         guards.check_monthly_budget()

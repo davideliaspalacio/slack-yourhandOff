@@ -254,6 +254,17 @@ def _cerrar_rojos(prospect_id: object, accion: object, user: dict) -> None:
         logger.warning("acciones: no se pudieron cerrar los avisos rojos: %s", type(exc).__name__)
 
 
+def _en_canal_privado(channel: object) -> bool:
+    """Si el clic viene del canal privado de los mensajes directos (`canal_dms`). Ante
+    un fallo, sí: lo que no se sabe si es privado se trata como privado."""
+    try:
+        privado = destinos.dms()
+    except Exception:
+        logger.exception("acciones: no se pudo leer el canal privado; el clic se da por privado")
+        return True
+    return privado is not None and isinstance(channel, str) and channel.strip().upper() == privado
+
+
 def _quitar_prioridad(blocks: list) -> None:
     """Quita la marca de prioridad de la cabecera (0039): una tarjeta que ya dice
     "Contacted" o "Discarded" no puede seguir diciendo "ACT NOW". Solo toca el primer
@@ -625,6 +636,10 @@ def _handle_linea(payload: dict, action: dict, channel: str) -> None:
     }
     if marcada:
         registro["conversacion"] = marcada
+    if (linea.conversacion or "").startswith("dm:") or _en_canal_privado(channel):
+        # Sale de sus mensajes directos, o se pulsó dentro del canal privado: lo que
+        # se cuente de este clic fuera de ahí (`rojos.historial`) no lo incluye.
+        registro["privado"] = True
     ledger.record_action("boton_pulsado", registro, prospect_id=linea.prospect_id)
     logger.info("acciones: %s desde el resumen sobre %s", accion, action.get("block_id"))
     _cerrar_rojos(linea.prospect_id, accion, user)
@@ -717,11 +732,11 @@ def _handle(payload: dict, settings: Settings) -> None:
 
     note = _apply_action(action_id, person)
 
-    ledger.record_action(
-        "boton_pulsado",
-        {"accion": action_id, "usuario": username, "usuario_id": user.get("id")},
-        prospect_id=prospect_id,
-    )
+    registro = {"accion": action_id, "usuario": username, "usuario_id": user.get("id")}
+    if _en_canal_privado(channel):
+        # Pulsado dentro del canal privado de los mensajes directos: como en una línea.
+        registro["privado"] = True
+    ledger.record_action("boton_pulsado", registro, prospect_id=prospect_id)
     logger.info("acciones: %s sobre %s", action_id, prospect_id)
     _cerrar_rojos(prospect_id, action_id, user)
 

@@ -89,11 +89,18 @@ def bot(monkeypatch, conn, restore_config):
     return fake
 
 
-def ajuste(clave, valor):
+# Cuándo "se tocó" un interruptor puesto con `ajuste`: antes de cualquier fecha de estos
+# tests. Los recordatorios no cuentan lo publicado antes de la última vez que se tocó
+# el suyo (`recordatorios_rojos.marca`), y aquí los avisos llevan fechas fijas.
+TOCADO = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def ajuste(clave, valor, tocado=TOCADO):
     db.execute(
-        "insert into config (key, value) values (%s, %s::jsonb) "
-        "on conflict (key) do update set value = excluded.value",
-        (clave, json.dumps(valor)),
+        "insert into config (key, value, updated_at) values (%s, %s::jsonb, %s) "
+        "on conflict (key) do update set value = excluded.value, "
+        "updated_at = excluded.updated_at",
+        (clave, json.dumps(valor), tocado),
     )
 
 
@@ -343,6 +350,9 @@ def test_the_next_opening_survives_a_clock_change(conn, restore_config):
     """El 8 de marzo de 2026 Nueva York adelanta la hora: "mañana a las 8" sigue siendo
     las 8 de allí, no 24 horas después."""
     noche = datetime(2026, 3, 7, 22, 0, tzinfo=NY)
+    # El 7 es sábado: de lunes a viernes, lo siguiente es el lunes a las 8 de allí.
+    assert rojos.proxima_apertura(noche).astimezone(NY) == datetime(2026, 3, 9, 8, 0, tzinfo=NY)
+    ajuste("rojos_dias_laborables", [1, 2, 3, 4, 5, 6, 7])
     assert rojos.proxima_apertura(noche).astimezone(NY) == datetime(2026, 3, 8, 8, 0, tzinfo=NY)
 
 
@@ -388,11 +398,18 @@ def test_one_row_per_person_of_the_same_message(conn):
     ids = {
         rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, ada),
         rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, bob),
-        rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, None),
-        rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, None),
+        rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, bob),
     }
-    assert len(ids) == 3 and None not in ids
-    assert len(filas()) == 3
+    assert len(ids) == 2 and None not in ids
+    assert len(filas()) == 2
+
+
+def test_an_alert_without_a_file_is_not_registered(conn):
+    """Sin ficha la tarjeta no lleva "Contacted" ni "Discard": nadie podría cerrarlo, así
+    que no se apunta y nadie lo recuerda."""
+    assert rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, None) is None
+    assert rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, "") is None
+    assert filas() == []
 
 
 @pytest.mark.parametrize("nivel", [prioridad.HOY, prioridad.FYI, None, "rojo"])
@@ -502,13 +519,10 @@ def test_closing_by_message_can_be_narrowed_to_one_person(conn):
     ada, bob = persona(), persona("UBOB", "Bob Lee")
     de_ada = rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, ada)
     de_bob = rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, bob)
-    sin_ficha = rojos.registrar(PRINCIPAL, "1.1", prioridad.PIDIERON, None)
-    otro = rojos.registrar(PRINCIPAL, "2.2", prioridad.PIDIERON, ada)
+    otro = rojos.registrar(PRINCIPAL, "2.2", prioridad.RESEARCH, ada)
 
     assert rojos.cerrar_de_mensaje(PRINCIPAL, "1.1", rojos.CONTACTADO, AG, ada) == [de_ada]
-    assert sorted(rojos.cerrar_de_mensaje(PRINCIPAL, "1.1", rojos.DESCARTAR, AG)) == sorted(
-        [de_bob, sin_ficha]
-    )
+    assert rojos.cerrar_de_mensaje(PRINCIPAL, "1.1", rojos.DESCARTAR, AG) == [de_bob]
     assert [a["id"] for a in rojos.abiertos()] == [otro]
 
 
@@ -603,9 +617,9 @@ def test_the_sweep_closes_a_dm_alert_answered_with_an_emoji_or_by_hand(conn, ext
 
 
 def test_the_sweep_expires_what_has_been_open_too_long(conn, restore_config):
-    pid = persona()
-    viejo = rojos.registrar(PRINCIPAL, "1.1", prioridad.RESEARCH, pid, ahora=hace(8 * 24 * 60))
-    reciente = rojos.registrar(PRINCIPAL, "1.2", prioridad.RESEARCH, pid, ahora=hace(6 * 24 * 60))
+    ada, bob = persona(), persona("UBOB", "Bob Lee")
+    viejo = rojos.registrar(PRINCIPAL, "1.1", prioridad.RESEARCH, ada, ahora=hace(8 * 24 * 60))
+    reciente = rojos.registrar(PRINCIPAL, "1.2", prioridad.RESEARCH, bob, ahora=hace(6 * 24 * 60))
     assert rojos.barrer() == 1
     assert (fila(viejo)["estado"], fila(viejo)["cierre_motivo"]) == ("caducado", "caducado")
     assert fila(reciente)["estado"] == "abierto"
@@ -628,11 +642,20 @@ def test_the_sweep_never_raises_and_does_nothing_with_the_registry_off(
 
 def test_the_worker_loop_runs_the_sweep_and_survives_it_failing(conn, monkeypatch):
     llamadas = []
-    monkeypatch.setattr(loop.rojos, "barrer", lambda: llamadas.append(1) or 2)
+    monkeypatch.setattr(loop.rojos, "barrer", lambda dueno=None: llamadas.append(dueno) or 2)
     loop._rojos_cierre()
-    assert llamadas == [1]
+    # Con el lector delante, `barrer` sabe quién es él para reconocer sus respuestas.
+    loop._rojos_cierre(FakeReader())
+    assert llamadas == [None, "UOWNER"]
 
-    def boom():
+    class SinIdentidad:
+        def owner_id(self):
+            raise RuntimeError("Slack no contesta")
+
+    loop._rojos_cierre(SinIdentidad())
+    assert llamadas[-1] is None
+
+    def boom(dueno=None):
         raise RuntimeError("no debería pasar, pero")
 
     monkeypatch.setattr(loop.rojos, "barrer", boom)
@@ -648,16 +671,14 @@ def test_open_alerts_come_oldest_first_with_the_persons_name(conn):
     ada, bob = persona(), persona("UBOB", "Bob Lee")
     nuevo = rojos.registrar(PRINCIPAL, "1.2", prioridad.RESEARCH, bob, ahora=hace(5))
     viejo = rojos.registrar(PRINCIPAL, "1.1", prioridad.NO_LEIDO, ada, ahora=hace(50))
-    sin_ficha = rojos.registrar(PRINCIPAL, "1.3", prioridad.PIDIERON, None, ahora=hace(1))
 
     todos = rojos.abiertos()
-    assert [a["id"] for a in todos] == [viejo, nuevo, sin_ficha]
+    assert [a["id"] for a in todos] == [viejo, nuevo]
     assert (todos[0]["full_name"], todos[0]["company_name"]) == ("Ada Ruiz", "Acme")
     assert (todos[0]["slack_user_id"], todos[0]["persona_estado"]) == ("UADA", "investigado")
-    assert todos[2]["prospect_id"] is None and todos[2]["full_name"] is None
     assert [a["id"] for a in rojos.abiertos(prospect_id=bob)] == [nuevo]
     assert [a["id"] for a in rojos.abiertos(de_dms=True)] == [viejo]
-    assert [a["id"] for a in rojos.abiertos(de_dms=False)] == [nuevo, sin_ficha]
+    assert [a["id"] for a in rojos.abiertos(de_dms=False)] == [nuevo]
     assert [a["id"] for a in rojos.abiertos(limite=1)] == [viejo]
 
 

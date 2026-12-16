@@ -10,15 +10,23 @@ salió una llamada. Desde 0055, con `resultado_activo` encendido:
   (o dos procesos) chocan con su clave única y solo uno pregunta.
 - **La respuesta** (`manejar_clic`, `guardar_nota`). El resultado se guarda, queda
   pendiente de escribirse en HubSpot (`crm/hubspot_resultado.py`) y el mensaje de la
-  pregunta se repinta diciendo qué se eligió y quién, ya sin botones. "Not a fit" hace
-  además lo mismo que "Not qualified" (0052): la persona pasa a descartada con su motivo.
-  "Add a note" abre una ventana de Slack; la app no lee mensajes escritos, así que es la
-  única forma de recoger texto. Si Slack no deja abrirla, no pasa nada más: los otros
-  tres botones siguen ahí.
+  pregunta se repinta diciendo qué se eligió y quién. "Add a note" se queda siempre (lo
+  normal es elegir un resultado y luego escribir la nota), y mientras el resultado sea
+  "Waiting on their reply" se quedan también "Call booked" y "Not a fit": es justo el
+  resultado que cambia, y no hay que esperar al recordatorio para decirlo. "Not a fit"
+  hace además lo mismo que "Not qualified" (0052): la persona pasa a descartada con su
+  motivo. "Add a note" abre una ventana de Slack; la app no lee mensajes escritos, así
+  que es la única forma de recoger texto. Si Slack no deja abrirla, no pasa nada más:
+  los otros botones siguen ahí.
 - **La espera** (`seguir_esperas`, la pasada del bucle). Si el resultado fue "Waiting on
   their reply" y en `resultado_espera_dias` no cambió nada, se le recuerda en ese mismo
   hilo, con un mensaje sugerido para copiar y tres botones ("Call booked", "Still
-  waiting", "Not a fit").
+  waiting", "Not a fit"). Si Slack no lo admite se reintenta, `MAX_INTENTOS_ESPERA`
+  veces como mucho (o ninguna, si el error es de los que no se arreglan solos), y
+  después se da por mandado. Si la persona contestó por mensaje directo no se dice
+  nada, a propósito: un mensaje en este hilo provocado por un DM diría, fuera del
+  canal privado, que hubo un DM; para eso están los botones que se quedan en la
+  pregunta.
 
 Tres reglas que este módulo no se salta:
 
@@ -81,6 +89,16 @@ MINUTOS_AVISO_CERRADO = 10
 # Cuántos recordatorios de espera por contacto como mucho: el primero, y uno más cada vez
 # que él contesta "Still waiting".
 MAX_AVISOS_ESPERA = 3
+# Cuántos fallos seguidos de Slack al publicar un recordatorio de espera antes de darlo
+# por mandado (0059), como `rojos.MAX_INTENTOS_RECORDATORIO`. La pasada corre en cada
+# vuelta del bucle: sin tope, cinco filas que no se pueden publicar la ocuparían para
+# siempre.
+MAX_INTENTOS_ESPERA = 3
+# Los errores de Slack que reintentar no arregla: el mensaje del que colgaba el hilo ya
+# no existe, o lo que se manda no es admisible. Se dan por mandados a la primera.
+ERRORES_SIN_ARREGLO = frozenset(
+    {"thread_not_found", "message_not_found", "invalid_blocks", "msg_too_long"}
+)
 # Cuántos recordatorios publica una pasada, y cuántas veces al día se llama al modelo.
 ESPERAS_POR_PASADA = 5
 SUGERENCIAS_POR_DIA = 20
@@ -126,7 +144,7 @@ _sugeridas: dict[tuple[str, int], str] = {}
 _SQL_FILA = """
     select r.id::text as id, r.prospect_id::text as prospect_id, r.channel_id, r.message_ts,
            r.hilo_ts, r.estado, r.de_dms, r.contactado_por, r.resultado, r.resultado_at,
-           r.resultado_por, r.nota, r.nota_por, r.espera_avisos,
+           r.resultado_por, r.nota, r.nota_por, r.espera_avisos, r.espera_intentos,
            p.full_name, p.company_name
       from resultados_contacto r
       join prospects p on p.id = r.prospect_id
@@ -227,8 +245,10 @@ def _texto_resultado(fila: dict) -> str:
 
 def bloques_pregunta(fila: dict) -> tuple[list[dict], str]:
     """El mensaje del hilo tal como está AHORA en la base, y su texto de reserva. Sin
-    resultado: la pregunta y sus cuatro botones. Con resultado: qué se eligió y quién, ya
-    sin botones. Se pinta siempre de la fila, nunca de lo que venga en una petición."""
+    resultado: la pregunta y sus cuatro botones. Con resultado: qué se eligió y quién, y
+    los botones que todavía sirven -- "Add a note" siempre, y con "Waiting on their
+    reply" además los dos a los que puede pasar. Se pinta siempre de la fila, nunca de
+    lo que venga en una petición."""
     nombre = nombre_visible(fila["full_name"])
     if fila["resultado"] is None:
         saludo = _mencion(fila["contactado_por"])
@@ -243,16 +263,23 @@ def bloques_pregunta(fila: dict) -> tuple[list[dict], str]:
         cuerpo += "\n" + _linea_nota(fila)
     bloques: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": cuerpo[:2900]}}]
     if fila["resultado"] is None:
-        bloques.append(
-            {
-                "type": "actions",
-                "block_id": BLOQUE_PREGUNTA + fila["id"],
-                "elements": [
-                    *_botones_resultado(fila["id"]),
-                    _boton(ETIQUETA_NOTA, ACCION_NOTA, fila["id"]),
-                ],
-            }
-        )
+        botones = _botones_resultado(fila["id"])
+    elif fila["resultado"] == rojos.ESPERANDO_RESPUESTA:
+        # Lo único que `_guardar_resultado` deja cambiar: de esperar a uno de los otros.
+        botones = [
+            boton
+            for boton in _botones_resultado(fila["id"])
+            if ACCIONES[boton["action_id"]] != rojos.ESPERANDO_RESPUESTA
+        ]
+    else:
+        botones = []
+    bloques.append(
+        {
+            "type": "actions",
+            "block_id": BLOQUE_PREGUNTA + fila["id"],
+            "elements": [*botones, _boton(ETIQUETA_NOTA, ACCION_NOTA, fila["id"])],
+        }
+    )
     return bloques, reserva
 
 
@@ -695,7 +722,7 @@ def _saldar_reservas(ahora: datetime) -> None:
     db.execute(
         "update resultados_contacto set espera_avisos = espera_avisos + 1, "
         "espera_avisado_at = espera_reservado_at, espera_reservado_at = null, "
-        "actualizado_at = now() "
+        "espera_intentos = 0, actualizado_at = now() "
         "where espera_reservado_at < %s - make_interval(mins => %s)",
         (ahora, rojos.RESERVA_MINUTOS),
     )
@@ -704,7 +731,8 @@ def _saldar_reservas(ahora: datetime) -> None:
 def _reservar_espera(fila: dict, ahora: datetime) -> bool:
     return (
         db.fetch_one(
-            "update resultados_contacto set espera_reservado_at = %s, actualizado_at = now() "
+            "update resultados_contacto set espera_reservado_at = %s, "
+            "espera_intentos = espera_intentos + 1, actualizado_at = now() "
             "where id = %s and resultado = 'esperando_respuesta' "
             "and espera_reservado_at is null and espera_avisos = %s returning id",
             (ahora, fila["id"], fila["espera_avisos"]),
@@ -715,20 +743,31 @@ def _reservar_espera(fila: dict, ahora: datetime) -> bool:
 
 def _cerrar_espera(fila_id: str, ahora: datetime, mandado: bool) -> None:
     """Suelta la reserva. `mandado` cuenta el recordatorio; sin él, la pasada siguiente lo
-    reintenta. Si esto falla la reserva se queda, y `_saldar_reservas` lo da por mandado."""
+    reintenta, y al `MAX_INTENTOS_ESPERA`.º fallo seguido se da por mandado igualmente,
+    para no reintentarlo para siempre (como `rojos.liberar_recordatorio`). Si esto falla
+    la reserva se queda, y `_saldar_reservas` lo da por mandado."""
     try:
         if mandado:
             db.execute(
                 "update resultados_contacto set espera_avisos = espera_avisos + 1, "
-                "espera_avisado_at = %s, espera_reservado_at = null, actualizado_at = now() "
-                "where id = %s and espera_reservado_at is not null",
+                "espera_avisado_at = %s, espera_reservado_at = null, espera_intentos = 0, "
+                "actualizado_at = now() where id = %s and espera_reservado_at is not null",
                 (ahora, fila_id),
             )
         else:
             db.execute(
-                "update resultados_contacto set espera_reservado_at = null, "
-                "actualizado_at = now() where id = %s",
-                (fila_id,),
+                """
+                update resultados_contacto
+                   set espera_avisos = espera_avisos
+                           + case when espera_intentos >= %(tope)s then 1 else 0 end,
+                       espera_avisado_at = case when espera_intentos >= %(tope)s
+                                                then %(ahora)s else espera_avisado_at end,
+                       espera_intentos = case when espera_intentos >= %(tope)s then 0
+                                              else espera_intentos end,
+                       espera_reservado_at = null, actualizado_at = now()
+                 where id = %(id)s and espera_reservado_at is not null
+                """,
+                {"tope": MAX_INTENTOS_ESPERA, "ahora": ahora, "id": fila_id},
             )
     except Exception:
         logger.exception("resultado: no se pudo soltar la reserva de la espera %s", fila_id)
@@ -829,11 +868,23 @@ def _empujon(fila: dict, dias: int, ahora: datetime) -> str:
         logger.exception("resultado: la sugerencia de espera falló; va la fija")
         texto = None
     if texto is None:
-        return _empujon_fijo(fila)
+        # También el fijo se guarda: si Slack falla al publicar, el reintento no vuelve
+        # a llamar (ni a pagar) al modelo por la misma fila.
+        texto = _empujon_fijo(fila)
     if len(_sugeridas) > 200:
         _sugeridas.clear()
     _sugeridas[clave] = texto
     return texto
+
+
+def _sin_arreglo(exc: BaseException) -> bool:
+    """Si Slack contestó con un error de los que reintentar no arregla."""
+    respuesta = getattr(exc, "response", None)
+    try:
+        error = respuesta.get("error") if respuesta is not None else None
+    except (AttributeError, TypeError):
+        return False
+    return error in ERRORES_SIN_ARREGLO
 
 
 def _avisar_espera(fila: dict, dias_config: int, ahora: datetime) -> bool:
@@ -855,8 +906,13 @@ def _avisar_espera(fila: dict, dias_config: int, ahora: datetime) -> bool:
         logger.warning("resultado: el recordatorio de espera no tiene dónde ir: %s", exc)
         _cerrar_espera(fila["id"], ahora, mandado=True)
         return False
-    except Exception:
+    except Exception as exc:
         logger.exception("resultado: no se pudo publicar el recordatorio de espera")
+        if _sin_arreglo(exc):
+            # El mensaje del que colgaba ya no existe, o Slack no admite lo que se
+            # manda: reintentarlo no cambia nada. Se da por mandado a la primera.
+            _cerrar_espera(fila["id"], ahora, mandado=True)
+            return False
     _cerrar_espera(fila["id"], ahora, mandado=mandado)
     return mandado
 

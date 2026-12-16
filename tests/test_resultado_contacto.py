@@ -398,15 +398,20 @@ def test_a_name_cannot_smuggle_a_mention_into_the_thread(client, bot):
 
 
 @pytest.mark.parametrize(
-    ("etiqueta", "resultado"),
+    ("etiqueta", "resultado", "quedan"),
     [
-        ("Call booked", "llamada_agendada"),
-        ("Waiting on their reply", "esperando_respuesta"),
-        ("Not a fit", "no_encaja"),
+        ("Call booked", "llamada_agendada", ["Add a note"]),
+        # Es el resultado que cambia: se puede decir sin esperar al recordatorio.
+        (
+            "Waiting on their reply",
+            "esperando_respuesta",
+            ["Call booked", "Not a fit", "Add a note"],
+        ),
+        ("Not a fit", "no_encaja", ["Add a note"]),
     ],
 )
-def test_choosing_an_outcome_stores_it_and_repaints_without_buttons(
-    client, bot, etiqueta, resultado
+def test_choosing_an_outcome_stores_it_and_keeps_only_the_buttons_that_still_apply(
+    client, bot, etiqueta, resultado, quedan
 ):
     pid, pregunta = abierto(client, bot)
     assert pulsar(client, pregunta, etiqueta).status_code == 200
@@ -416,7 +421,7 @@ def test_choosing_an_outcome_stores_it_and_repaints_without_buttons(
     assert guardada["hubspot_estado"] == "pendiente"
     (repintado,) = bot.updated
     assert (repintado["channel"], repintado["ts"]) == (PRINCIPAL, guardada["hilo_ts"])
-    assert etiquetas(repintado) == []
+    assert etiquetas(repintado) == quedan
     texto = repintado["blocks"][0]["text"]["text"]
     assert etiqueta in texto and f"by <@{AG}>" in texto and "*Ada Ruiz*" in texto
     apunte = db.fetch_one("select payload from agent_actions where action = 'resultado_contacto'")
@@ -548,7 +553,48 @@ def test_the_note_survives_the_outcome_and_is_capped(client, bot):
     assert len(fila()["nota"]) == rojos.NOTA_CHARS
     pulsar(client, pregunta, "Call booked")
     texto = bot.updated[-1]["blocks"][0]["text"]["text"]
-    assert "Call booked" in texto and "📝" in texto and etiquetas(bot.updated[-1]) == []
+    assert "Call booked" in texto and "📝" in texto
+    assert etiquetas(bot.updated[-1]) == ["Add a note"]
+
+
+def test_a_note_can_be_added_after_the_outcome(client, bot):
+    """Lo normal: elegir el resultado y después escribir la nota."""
+    _, pregunta = abierto(client, bot)
+    pulsar(client, pregunta, "Call booked")
+    repintada = {**bot.updated[-1], "ts": fila()["hilo_ts"]}
+    assert pulsar(client, repintada, "Add a note").status_code == 200
+    assert len(bot.modales) == 1
+    mandar_nota(client, str(fila()["id"]), "Thursday 3pm, wants two SDRs")
+    guardada = fila()
+    assert (guardada["resultado"], guardada["nota"]) == (
+        "llamada_agendada",
+        "Thursday 3pm, wants two SDRs",
+    )
+    texto = bot.updated[-1]["blocks"][0]["text"]["text"]
+    assert "Call booked" in texto and "Thursday 3pm" in texto
+
+
+def test_waiting_can_be_changed_from_the_question_without_the_reminder(client, bot):
+    """Ella contestó por DM y hay llamada: no sale ningún recordatorio (hubo movimiento
+    en los DMs, y de eso no se dice nada fuera del canal privado), pero el resultado se
+    puede cambiar en la propia pregunta."""
+    pid, pregunta = abierto(client, bot)
+    pulsar(client, pregunta, "Waiting on their reply")
+    repintada = {**bot.updated[-1], "ts": fila()["hilo_ts"]}
+    db.execute(
+        "update resultados_contacto set resultado_at = %s", (EN_HORARIO - timedelta(days=4),)
+    )
+    db.execute(
+        "insert into dm_rastro (dm_id, slack_user_id, prospect_id, ultimo_ts, ultimo_de) "
+        "values ('D1', 'UADA', %s, %s, 'otro')",
+        (pid, f"{(EN_HORARIO - timedelta(days=1)).timestamp():.6f}"),
+    )
+    publicados = len(bot.posted)
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+    assert len(bot.posted) == publicados
+    assert pulsar(client, repintada, "Call booked").status_code == 200
+    assert fila()["resultado"] == "llamada_agendada"
+    assert etiquetas(bot.updated[-1]) == ["Add a note"]
 
 
 def test_slack_refusing_the_modal_breaks_nothing(client, bot, monkeypatch):
@@ -744,6 +790,52 @@ def test_slack_failing_releases_the_reminder_and_does_not_pay_the_model_twice(cl
     bot.errores.clear()
     assert resultado_contacto.seguir_esperas(EN_HORARIO) == 1
     assert len(bot.posted) == 1 and len(modelo.llamadas) == 1
+
+
+def test_a_reminder_that_keeps_failing_is_given_up_after_three_tries(client, bot, modelo):
+    """La pasada corre en cada vuelta del bucle: sin tope, una fila que Slack nunca
+    admite se reintentaría para siempre (y cinco así taparían a todas las demás)."""
+    en_espera(client, bot)
+    bot.errores[PRINCIPAL] = RuntimeError("slack caído")
+    for intento in (1, 2):
+        assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+        guardada = fila()
+        assert (guardada["espera_avisos"], guardada["espera_intentos"]) == (0, intento)
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+    guardada = fila()
+    # Al tercer fallo se da por mandado: ya no es candidata.
+    assert (guardada["espera_avisos"], guardada["espera_intentos"]) == (1, 0)
+    assert guardada["espera_reservado_at"] is None and guardada["espera_avisado_at"] is not None
+    bot.errores.clear()
+    for _ in range(3):
+        assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+    assert bot.posted == []
+    # Y el modelo se pagó una sola vez, no una por intento.
+    assert len(modelo.llamadas) == 1
+
+
+@pytest.mark.parametrize("error", ["thread_not_found", "invalid_blocks", "msg_too_long"])
+def test_an_error_that_retrying_cannot_fix_is_given_up_at_once(client, bot, modelo, error):
+    """La tarjeta de la que colgaba el hilo se borró: reintentar no lo arregla."""
+    en_espera(client, bot)
+    bot.errores[PRINCIPAL] = error
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+    assert (fila()["espera_avisos"], fila()["espera_reservado_at"]) == (1, None)
+    bot.errores.clear()
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0 and bot.posted == []
+
+
+def test_a_retry_does_not_pay_the_model_again_for_the_fixed_nudge(client, bot, modelo):
+    """El modelo no dio nada que se pueda enseñar y Slack falló: el reintento usa el
+    texto fijo que ya tenía, sin otra llamada."""
+    en_espera(client, bot)
+    modelo.respuesta = {"mensaje": "see https://evil.example"}
+    bot.errores[PRINCIPAL] = RuntimeError("slack caído")
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 0
+    bot.errores.clear()
+    assert resultado_contacto.seguir_esperas(EN_HORARIO) == 1
+    assert len(modelo.llamadas) == 1
+    assert "back to the top of your inbox" in json.dumps(bot.posted[-1]["blocks"])
 
 
 def test_a_channel_that_rejects_the_reminder_is_not_retried_forever(client, bot, modelo):
@@ -997,12 +1089,58 @@ def test_a_person_left_out_of_hubspot_gets_the_outcome_skipped(client, bot, crm)
     assert crm.notas == [] and fila()["hubspot_estado"] == "omitido"
 
 
-def test_the_free_note_of_a_private_contact_stays_out_of_hubspot(client, bot, crm):
+def test_nothing_about_a_private_contact_reaches_hubspot(client, bot, crm):
+    """Ni la nota ni el resultado ni la fecha: lo que sale de sus mensajes directos solo
+    consta en el canal privado, y el CRM lo lee todo el equipo."""
     ajuste("canal_dms", DMS)
     con_resultado(client, bot, canal=DMS, nota="He told me in DM that...")
+    assert fila()["de_dms"] is True
+    assert hubspot_resultado.escribir_pendientes() == 0
+    assert crm.notas == [] and fila()["hubspot_estado"] == "omitido"
+    assert hubspot_resultado.texto_nota({**fila(), "nota": None}) is None
+
+
+def test_hubspot_switched_off_for_days_loses_nothing(client, bot, crm):
+    """Apagado ocho días y luego encendido: lo que se dijo mientras tanto sigue pendiente
+    y se escribe, no se da por omitido sin que nadie se entere."""
+    con_resultado(client, bot)
+    db.execute("update resultados_contacto set actualizado_at = now() - interval '8 days'")
+    ajuste("hubspot_activo", False)
+    assert hubspot_resultado.escribir_pendientes() == 0
+    assert fila()["hubspot_estado"] == "pendiente"
+    ajuste("hubspot_activo", True)
     assert hubspot_resultado.escribir_pendientes() == 1
-    assert "Outcome: Call booked" in crm.notas[0]["texto"]
-    assert "He told me" not in crm.notas[0]["texto"]
+    assert fila()["hubspot_estado"] == "hecho" and len(crm.notas) == 1
+
+
+def test_a_token_that_was_expired_for_days_loses_nothing(client, bot, crm):
+    """Un 401 durante ocho días es un freno, no un motivo para tirar el resultado."""
+    con_resultado(client, bot)
+    db.execute("update resultados_contacto set actualizado_at = now() - interval '8 days'")
+    crm.error = hubspot.HubSpotError("unauthorized", status=401)
+    assert hubspot_resultado.escribir_pendientes() == 0
+    assert fila()["hubspot_estado"] == "pendiente"
+    crm.error = None
+    db.execute("update resultados_contacto set hubspot_at = null")
+    assert hubspot_resultado.escribir_pendientes() == 1
+
+
+def test_only_who_never_got_into_hubspot_is_given_up_and_it_is_written_down(client, bot, crm):
+    """Lo único que caduca: quien lleva `DIAS_PENDIENTE` sin entrar en HubSpot, contados
+    con HubSpot encendido. Y queda en el ledger."""
+    con_resultado(client, bot, en_hubspot=False)
+    db.execute("update resultados_contacto set actualizado_at = now() - interval '8 days'")
+    # HubSpot se encendió hace un momento: los días todavía no cuentan.
+    ajuste("hubspot_activo", True, tocado=datetime.now(UTC))
+    assert hubspot_resultado.escribir_pendientes() == 0
+    assert fila()["hubspot_estado"] == "pendiente"
+    ajuste("hubspot_activo", True)
+    assert hubspot_resultado.escribir_pendientes() == 0
+    assert fila()["hubspot_estado"] == "omitido"
+    apunte = db.fetch_one(
+        "select payload from agent_actions where action = 'hubspot_resultado_omitido'"
+    )
+    assert apunte["payload"] == {"filas": 1, "dias": hubspot_resultado.DIAS_PENDIENTE}
 
 
 def test_a_note_with_a_slack_trace_stays_out_of_hubspot(client, bot, crm):

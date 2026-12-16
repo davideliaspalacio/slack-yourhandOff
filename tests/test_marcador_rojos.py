@@ -121,8 +121,10 @@ def aviso(
     )["id"]
 
 
-def resultado(aviso_id, valor, cuando=DENTRO + timedelta(hours=2), pid=None) -> None:
-    """Un hilo de "cómo fue" (enlazado o no a un aviso rojo) con su resultado."""
+def resultado(aviso_id, valor, cuando=DENTRO + timedelta(hours=2), pid=None, contactado=None):
+    """Un hilo de "cómo fue" (de la persona de un aviso rojo, o de otra) con su resultado.
+    El "Contacted" que lo abrió se pulsó en `contactado` (por omisión, una hora después
+    de `DENTRO`: después de salir el aviso y antes de decir nada)."""
     if pid is None:
         fila = (
             db.fetch_one(
@@ -134,9 +136,16 @@ def resultado(aviso_id, valor, cuando=DENTRO + timedelta(hours=2), pid=None) -> 
         pid = fila["pid"] if fila else persona()
     db.execute(
         "insert into resultados_contacto (prospect_id, channel_id, message_ts, estado, "
-        "aviso_rojo_id, resultado, resultado_at) values (%s, 'CHANDOFF', %s, 'publicado', "
-        "%s, %s, %s)",
-        (pid, f"1766000000.{next(_n):06d}", aviso_id, valor, cuando if valor else None),
+        "aviso_rojo_id, resultado, resultado_at, contactado_at) "
+        "values (%s, 'CHANDOFF', %s, 'publicado', %s, %s, %s, %s)",
+        (
+            pid,
+            f"1766000000.{next(_n):06d}",
+            aviso_id,
+            valor,
+            cuando if valor else None,
+            contactado or DENTRO + timedelta(hours=1),
+        ),
     )
 
 
@@ -338,11 +347,55 @@ def test_an_outcome_without_a_red_alert_is_not_counted(listo):
     assert (c.contactados, c.llamadas, c.sin_resultado) == (1, 0, 1)
 
 
-def test_an_outcome_of_the_same_person_on_another_message_is_not_counted(listo):
+def test_the_outcome_counts_for_the_alert_wherever_contacted_was_pressed(listo):
+    """El enlace es por persona y por fechas, no por `aviso_rojo_id`: el "Contacted" pudo
+    pulsarse en otro mensaje (la línea del resumen) y sigue siendo el de ese aviso."""
     pid = persona()
     aviso(cierre="contactado", pid=pid)
     resultado(None, "llamada_agendada", pid=pid)
-    assert contar().llamadas == 0
+    assert contar().llamadas == 1
+
+
+def test_a_contact_from_before_the_alert_is_not_its_outcome(listo):
+    pid = persona()
+    aviso(cierre="contactado", pid=pid)
+    resultado(
+        None,
+        "llamada_agendada",
+        cuando=DENTRO - timedelta(days=1),
+        pid=pid,
+        contactado=DENTRO - timedelta(days=2),
+    )
+    c = contar()
+    assert (c.contactados, c.llamadas, c.sin_resultado) == (1, 0, 1)
+
+
+def test_one_contacted_that_closed_two_alerts_gives_both_its_outcome(listo):
+    """ "Contacted" cierra todos los avisos abiertos de la persona: los dos tienen el
+    resultado de ese contacto, y ninguno se queda en "no outcome yet" para siempre."""
+    pid = persona()
+    primero = aviso(cierre="contactado", pid=pid, tipo="research")
+    aviso(cierre="contactado", pid=pid, tipo="pidieron")
+    resultado(primero, "llamada_agendada")
+    c = contar()
+    assert (c.contactados, c.llamadas, c.sin_resultado) == (2, 2, 0)
+
+
+def test_a_later_alert_keeps_its_own_contact(listo):
+    """El aviso del lunes (contactado, esperando) y el reaviso del jueves (contactado,
+    llamada): el contacto del jueves es del aviso del jueves, no pisa al del lunes."""
+    pid = persona()
+    lunes = datetime(2026, 12, 7, 10, 0, tzinfo=NY)
+    jueves = datetime(2026, 12, 10, 10, 0, tzinfo=NY)
+    aviso(publicado=lunes, cierre="contactado", pid=pid)
+    aviso(publicado=jueves, cierre="contactado", pid=pid, reaviso=True)
+    hora = timedelta(hours=1)
+    resultado(
+        None, "esperando_respuesta", cuando=lunes + 2 * hora, pid=pid, contactado=lunes + hora
+    )
+    resultado(None, "llamada_agendada", cuando=jueves + 2 * hora, pid=pid, contactado=jueves + hora)
+    c = contar()
+    assert (c.contactados, c.llamadas, c.esperando) == (2, 1, 1)
 
 
 def test_an_outcome_belongs_to_the_week_its_alert_was_raised(listo):
@@ -375,11 +428,24 @@ def test_the_last_outcome_said_is_the_one_that_counts_and_the_alert_counts_once(
 
 
 def test_an_outcome_only_counts_under_a_contacted_alert(listo):
-    """Las cuatro cuentas de resultado reparten los "Contacted": un resultado enlazado a
-    un aviso que se cerró de otra forma no puede dar más llamadas que contactos."""
-    resultado(aviso(cierre="respondido"), "llamada_agendada")
+    """Las cuatro cuentas de resultado reparten los "Contacted": un resultado de alguien
+    cuyo aviso se descartó no puede dar más llamadas que contactos."""
+    resultado(aviso(cierre="descartar"), "llamada_agendada")
     c = contar()
-    assert (c.contactados, c.llamadas, c.respondidos) == (0, 0, 1)
+    assert (c.contactados, c.llamadas, c.descartes) == (0, 0, 1)
+
+
+@pytest.mark.parametrize("cierre", ["respuesta_detectada", "respondido"])
+def test_contacted_after_the_system_saw_a_reply_counts_as_contacted(listo, cierre):
+    """El sistema cerró el aviso al verle contestar y después él pulsó "Contacted" y dijo
+    cómo fue: es un contacto con su resultado, no un "already replied" sin llamada."""
+    resultado(aviso(cierre=cierre), "llamada_agendada")
+    c = contar()
+    assert (c.contactados, c.llamadas, c.respondidos, c.atendidos) == (1, 1, 0, 1)
+    # Sin "Contacted" detrás sigue siendo lo que era.
+    aviso(cierre=cierre)
+    c = contar()
+    assert (c.contactados, c.respondidos, c.atendidos) == (1, 1, 2)
 
 
 # -- la semana ----------------------------------------------------------------------
@@ -624,8 +690,10 @@ def test_nobody_is_named_and_it_goes_to_the_main_channel(listo, slack):
 def test_the_module_reads_no_names_and_knows_no_other_channel():
     fuente = inspect.getsource(marcador_rojos)
     assert "destinos." not in fuente and "canal=" not in fuente
-    for columna in ("full_name", "company_name", "slack_user_id", "prospect_id", "nota"):
+    for columna in ("full_name", "company_name", "slack_user_id", "nota"):
         assert columna not in marcador_rojos._SQL_SEMANA
+    # La ficha solo sirve para emparejar cada aviso con su contacto: no se lee.
+    assert "prospect_id" not in marcador_rojos._SQL_SEMANA.split("from avisos_rojos a")[0]
     # El único que publica es el escritor de Handoff, y aquí no hay cliente de Slack.
     assert "WebClient" not in fuente and "chat_postMessage" not in fuente
 

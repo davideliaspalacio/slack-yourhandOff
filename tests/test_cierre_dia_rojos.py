@@ -203,11 +203,11 @@ def test_a_profile_name_cannot_break_the_message(activo):
     assert "<!channel>" not in todo(activo.posted[0])
 
 
-def test_an_alert_without_a_file_is_listed_without_a_name_or_a_menu(activo):
-    rojo(None, ny(10), tipo=prioridad.PIDIERON)
-    assert publicar() == 1
-    assert lineas(activo.posted[0])[0].startswith("• *Someone without a profile* · they asked")
-    assert not [b for b in activo.posted[0]["blocks"] if b.get("accessory")]
+def test_an_alert_without_a_file_is_never_listed(activo):
+    """No se apunta (nadie podría cerrarlo), así que tampoco vuelve aquí cada tarde."""
+    assert rojo(None, ny(10), tipo=prioridad.PIDIERON) is None
+    assert publicar() == 0
+    assert activo.posted == []
 
 
 def test_a_long_list_is_cut_and_counted(activo, monkeypatch):

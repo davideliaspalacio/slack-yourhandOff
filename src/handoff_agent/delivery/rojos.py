@@ -8,16 +8,20 @@ escalado, el cierre del día, el marcador semanal y el resultado de cada contact
 uno en su módulo y detrás de su interruptor. Aquí vive solo lo que comparten:
 
 - **Registrar** (`registrar`): lo llama quien publica, justo después de publicar, con el
-  nivel con el que pintó el aviso. Solo apunta lo rojo. Una fila por mensaje y persona:
-  la alerta de un hilo y el aviso de conversaciones juntan a varias personas en un
-  mensaje, y cada una se atiende por separado.
+  nivel con el que pintó el aviso. Solo apunta lo rojo, y solo lo que tiene ficha (sin
+  ficha no hay botón que lo cierre). Una fila por mensaje y persona: la alerta de un
+  hilo y el aviso de conversaciones juntan a varias personas en un mensaje, y cada una
+  se atiende por separado. Y una sola fila ABIERTA por persona y tipo: si se vuelve a
+  avisar de lo mismo, la fila que ya había se muda al mensaje nuevo.
 - **Cerrar** (`cerrar_de_persona`, `cerrar_de_mensaje`, `barrer`): los botones
-  (`web/app.py`), la comprobación en vivo de hilos y menciones (`seguimiento.py`) y una
-  pasada barata del bucle que mira lo que nadie avisa -- la persona fue descartada por
-  otro camino, él le escribió por mensaje directo, o el aviso lleva demasiados días.
-- **Leer** (`abiertos`, `obtener`, `de_mensaje`, `historial`).
+  (`web/app.py`), la comprobación en vivo de hilos y menciones (`seguimiento.py`,
+  `recordatorios_rojos.py`) y una pasada barata del bucle que mira lo que nadie avisa
+  -- la persona fue descartada o marcada contactada por otro camino, él le escribió por
+  mensaje directo o le contestó en el club, o el aviso lleva demasiados días.
+- **Leer** (`abiertos`, `obtener`, `de_mensaje`, `historial`, `origenes`).
 - **Los ajustes** (`ajuste`, `activo`, `calendario`), **el horario** (`en_horario`,
-  `proxima_apertura`, `apertura_siguiente`) y **el reloj de una pasada** (`plazo`).
+  `proxima_apertura`, `apertura_siguiente`, `tras_horas_de_trabajo`) y **el reloj de una
+  pasada** (`plazo`).
 - **Dónde se publica lo que cuelga de un aviso** (`hilo_de`, `publicar_en_hilo`,
   `repartir`), con la regla de privacidad dentro.
 - **Las reservas** de las columnas compartidas (`reservar_recordatorio` y compañía), para
@@ -112,7 +116,8 @@ _reloj = time.monotonic
 
 ZONA_POR_DEFECTO = "America/New_York"
 
-# Todas las claves de 0055 con su valor por omisión: el mismo que siembra la migración
+# Todas las claves de 0055 (y la de 0059) con su valor por omisión: el mismo que siembra
+# la migración
 # (un test lo vigila). Es lo que contesta `ajuste` si la clave falta, tiene un valor de
 # otro tipo o la base no responde.
 DEFECTOS: dict[str, object] = {
@@ -123,6 +128,8 @@ DEFECTOS: dict[str, object] = {
     "rojos_recordatorio_manana": True,
     "rojos_hora_inicio": 8,
     "rojos_hora_fin": 18,
+    # 0059: qué días hay recordatorios (ISO, 1 es lunes). De lunes a viernes.
+    "rojos_dias_laborables": [1, 2, 3, 4, 5],
     "rojos_posponer_minutos": 120,
     "rojos_escalar_horas": 4,
     "rojos_escalar_a": "",
@@ -231,36 +238,86 @@ def horario() -> tuple[int, int]:
     return inicio, fin
 
 
+def dias_laborables() -> frozenset[int]:
+    """Los días de la semana con horario de trabajo (`rojos_dias_laborables`, ISO: 1 es
+    lunes y 7 domingo). Si lo guardado no es una lista de días que valga, de lunes a
+    viernes: un valor mal puesto no puede callar los recordatorios para siempre."""
+    valor = ajuste("rojos_dias_laborables")
+    validos = (
+        isinstance(valor, list)
+        and 1 <= len(valor) <= 7
+        and all(isinstance(d, int) and not isinstance(d, bool) and 1 <= d <= 7 for d in valor)
+    )
+    return frozenset(valor if validos else DEFECTOS["rojos_dias_laborables"])  # type: ignore[arg-type]
+
+
 def en_horario(ahora: datetime | None = None) -> bool:
-    """Si `ahora` cae dentro del horario de trabajo. `ahora` lleva zona (por omisión, el
-    momento actual)."""
+    """Si `ahora` cae dentro del horario de trabajo: un día laborable y entre sus horas.
+    `ahora` lleva zona (por omisión, el momento actual)."""
     inicio, fin = horario()
-    return inicio <= (ahora or datetime.now(UTC)).astimezone(zona()).hour < fin
+    local = (ahora or datetime.now(UTC)).astimezone(zona())
+    return local.isoweekday() in dias_laborables() and inicio <= local.hour < fin
+
+
+def _siguiente_laborable(apertura: datetime, dias: frozenset[int]) -> datetime:
+    """`apertura` (local, a la hora de inicio) o, si ese día no se trabaja, la misma
+    hora del primer día que sí. Suma de calendario: con un cambio de hora por medio
+    sigue siendo "a las `inicio`"."""
+    for _ in range(7):
+        if apertura.isoweekday() in dias:
+            break
+        apertura += timedelta(days=1)
+    return apertura
 
 
 def proxima_apertura(ahora: datetime | None = None) -> datetime:
     """Cuándo se puede mandar lo siguiente: `ahora` mismo si está en horario; si no, el
-    próximo inicio de horario (hoy si aún no ha empezado, mañana si ya acabó). En UTC."""
+    próximo inicio de horario (hoy si aún no ha empezado, y si no el siguiente día
+    laborable: lo del viernes por la noche, el lunes). En UTC."""
     momento = ahora or datetime.now(UTC)
     inicio, fin = horario()
+    dias = dias_laborables()
     local = momento.astimezone(zona())
-    if inicio <= local.hour < fin:
+    hoy_se_trabaja = local.isoweekday() in dias
+    if hoy_se_trabaja and inicio <= local.hour < fin:
         return momento.astimezone(UTC)
     apertura = local.replace(hour=inicio, minute=0, second=0, microsecond=0)
-    if local.hour >= fin:
+    if hoy_se_trabaja and local.hour >= fin:
         # Suma de calendario: con un cambio de hora por medio sigue siendo "mañana a
         # las `inicio`", no 24 horas después.
         apertura += timedelta(days=1)
-    return apertura.astimezone(UTC)
+    return _siguiente_laborable(apertura, dias).astimezone(UTC)
 
 
 def apertura_siguiente(desde: datetime) -> datetime:
-    """El inicio del horario del día SIGUIENTE a `desde` (en `zona()`): cuándo toca el
-    recordatorio de "la mañana siguiente" de un aviso publicado en `desde`. En UTC."""
+    """El inicio del horario del día laborable SIGUIENTE al de `desde` (en `zona()`):
+    cuándo toca el recordatorio de "la mañana siguiente" de un aviso publicado en
+    `desde`. En UTC."""
     inicio, _ = horario()
     local = desde.astimezone(zona())
     manana = local.replace(hour=inicio, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    return manana.astimezone(UTC)
+    return _siguiente_laborable(manana, dias_laborables()).astimezone(UTC)
+
+
+def tras_horas_de_trabajo(desde: datetime, horas: float) -> datetime:
+    """El momento en que se cumplen `horas` de HORARIO DE TRABAJO contadas desde `desde`
+    (o desde la siguiente apertura, si `desde` cae fuera de horas). Las horas de la
+    noche y del fin de semana no cuentan: cuatro horas desde las cinco de la tarde, con
+    horario de 8 a 18, se cumplen a las once de la mañana siguiente. En UTC."""
+    _, fin = horario()
+    momento = proxima_apertura(desde)
+    quedan = timedelta(hours=horas)
+    # Un tope de vueltas por si el horario fuera imposible: nunca un bucle sin fin.
+    for _ in range(400):
+        local = momento.astimezone(zona())
+        cierre = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=fin)
+        hueco = cierre.astimezone(UTC) - momento
+        if quedan <= hueco:
+            return momento + quedan
+        if hueco > timedelta(0):
+            quedan -= hueco
+        momento = proxima_apertura(cierre.astimezone(UTC))
+    return momento
 
 
 # ---------------------------------------------------------------------------------
@@ -290,7 +347,9 @@ def registrar(
 
     - `canal`, `ts`: lo que devolvió `slack_writer.post_card` (dónde quedó de verdad).
     - `tipo`: una constante de `prioridad.TIPOS`.
-    - `prospect_id`: de quién habla. None si el aviso salió sin ficha.
+    - `prospect_id`: de quién habla. Un aviso que salió sin ficha NO se apunta: su
+      tarjeta no lleva "Contacted" ni "Discard", así que nadie podría cerrarlo, y un
+      aviso que no se puede cerrar no se recuerda.
     - `nivel`: el nivel con el que se pintó el aviso (lo que devolvió
       `prioridad.visible`). Solo se apunta si es `prioridad.AHORA`; con cualquier otro
       -- también None, las marcas apagadas -- no se hace nada. Así cada sitio que
@@ -300,7 +359,13 @@ def registrar(
     - `reaviso`: es alguien ya contactado que vuelve (punto 10).
 
     Es idempotente por mensaje y persona: registrar dos veces lo mismo devuelve la misma
-    fila y no cambia nada de ella (ni la reabre)."""
+    fila y no cambia nada de ella (ni la reabre).
+
+    Y hay una sola fila ABIERTA por persona y tipo: si esa persona ya tiene abierto un
+    aviso del mismo tipo (el seguimiento vuelve a avisar de la misma conversación cada
+    pocas horas), no nace otra fila: la que había se MUDA al mensaje nuevo, con sus
+    recordatorios, su escalado y su `publicado_at` tal como estaban. Es la misma espera,
+    y se sigue en el hilo del aviso más reciente."""
     try:
         if nivel != prioridad.AHORA or not activo("rojos_registro_activo"):
             return None
@@ -308,16 +373,57 @@ def registrar(
             logger.warning("rojos: aviso sin registrar, datos que no valen (tipo=%r)", tipo)
             return None
         persona = _uuid(prospect_id)
+        if persona is None:
+            logger.info("rojos: aviso %s sin ficha; no se apunta, nadie podría cerrarlo", tipo)
+            return None
         privado = bool(de_dms) or tipo in TIPOS_DE_DMS or _es_canal_dms(canal)
+        mudada = db.fetch_one(
+            """
+            update avisos_rojos
+               set channel_id = %(canal)s, message_ts = %(ts)s,
+                   reaviso = reaviso or %(reaviso)s, actualizado_at = now()
+             where id = (select id from avisos_rojos
+                          where estado = 'abierto' and prospect_id = %(persona)s::uuid
+                            and tipo = %(tipo)s and de_dms = %(privado)s
+                          order by publicado_at, id limit 1)
+               -- Si este mensaje ya tiene su fila para esa persona (abierta o no), es
+               -- un registro repetido y no hay nada que mudar.
+               and not exists (select 1 from avisos_rojos
+                                where channel_id = %(canal)s and message_ts = %(ts)s
+                                  and prospect_id = %(persona)s::uuid)
+            returning id::text as id
+            """,
+            {
+                "canal": canal,
+                "ts": ts,
+                "persona": persona,
+                "tipo": tipo,
+                "privado": privado,
+                "reaviso": bool(reaviso),
+            },
+        )
+        if mudada is not None:
+            return mudada["id"]
         fila = db.fetch_one(
             """
             insert into avisos_rojos
-                   (channel_id, message_ts, prospect_id, tipo, de_dms, reaviso, publicado_at)
-            values (%s, %s, %s, %s, %s, %s, %s)
+                   (channel_id, message_ts, prospect_id, tipo, de_dms, reaviso, publicado_at,
+                    persona_estado)
+            values (%s, %s, %s, %s, %s, %s, %s,
+                    (select state::text from prospects where id = %s::uuid))
             on conflict do nothing
             returning id::text as id
             """,
-            (canal, ts, persona, tipo, privado, bool(reaviso), ahora or datetime.now(UTC)),
+            (
+                canal,
+                ts,
+                persona,
+                tipo,
+                privado,
+                bool(reaviso),
+                ahora or datetime.now(UTC),
+                persona,
+            ),
         )
         if fila is None:
             fila = db.fetch_one(
@@ -393,8 +499,9 @@ def cerrar_de_mensaje(
     ahora: datetime | None = None,
 ) -> list[str]:
     """Cierra los avisos rojos abiertos de UN mensaje: todos, o solo el de
-    `prospect_id` si se da (un mensaje con varias personas). Para lo que no tiene ficha
-    y no se puede cerrar por persona. Lo demás, como `cerrar_de_persona`."""
+    `prospect_id` si se da (un mensaje con varias personas). Para cerrar UN aviso sin
+    tocar los demás de esa persona (la comprobación en vivo de
+    `recordatorios_rojos.py`). Lo demás, como `cerrar_de_persona`."""
     try:
         if not canal or not ts:
             return []
@@ -416,80 +523,213 @@ def cerrar_de_mensaje(
         return []
 
 
-def barrer(ahora: datetime | None = None) -> int:
+def barrer(ahora: datetime | None = None, dueno: str | None = None) -> int:
     """La pasada barata del bucle: cierra lo que nadie avisa de que se cerró. Devuelve
-    cuántos avisos cerró. Nunca lanza, y no habla con Slack: son cuatro `update`.
+    cuántos avisos cerró. Nunca lanza, y no habla con Slack: son unos pocos `update`.
 
     1. **La persona fue descartada por otro camino** (el panel, Claude, otro resumen):
        `caducado` / `descartado`.
-    2. **Él le escribió por mensaje directo después del aviso** (`dm_rastro`, el rastro
+    2. **La persona fue marcada contactada (o cliente) por otro camino**, sin botón de
+       Slack: `atendido` / `contactado`. Se sabe porque su estado ya no es el que tenía
+       cuando salió el aviso (`persona_estado`, 0059); un lead caliente ya estaba
+       `contactado` al salir el suyo, y ese no se cierra por esto.
+    3. **Él le escribió por mensaje directo después del aviso** (`dm_rastro`, el rastro
        que deja `ingest/dms.py`: quién habló último y cuándo, nunca qué):
        `atendido` / `respuesta_detectada`. Vale para cualquier tipo de aviso. Y si el
        aviso ES de esa conversación (`de_dms`), también si reaccionó con un emoji o
        marcó "Already replied" sobre su último mensaje.
-    3. **Lleva abierto más de `rojos_caducan_dias`**: `caducado` / `caducado`.
-    4. **Una reserva de recordatorio vieja** (el worker murió publicando): se da por
+    4. **Él contestó en el club y el watcher ya lo guardó** (solo con `dueno`, su id en
+       el Slack del club): hay un mensaje suyo posterior en el hilo del mensaje que
+       causó el aviso (`_SQL_ORIGEN`) o, si era una mención suelta, en ese canal --
+       la misma regla que `seguimiento_canal`. `atendido` / `respuesta_detectada`. Sin
+       esto, lo ya contestado y guardado no lo veía nadie: `seguimiento.py` solo
+       comprueba en vivo lo que la base todavía cree sin contestar.
+    5. **Lleva abierto más de `rojos_caducan_dias`**: `caducado` / `caducado`.
+    6. **Una reserva de recordatorio vieja** (el worker murió publicando): se da por
        mandado (`RESERVA_MINUTOS`). No cierra nada.
 
-    Los hilos y las menciones contestados en un canal no se ven desde aquí: los cierra
-    `seguimiento.py` cuando su comprobación en vivo contra Slack lo confirma."""
+    Lo que contestó con una reacción, o en un hilo que el watcher no lee, lo cierra la
+    comprobación en vivo contra Slack (`seguimiento.py`, y `recordatorios_rojos.py`
+    justo antes de insistir)."""
     momento = ahora or datetime.now(UTC)
     try:
         if not activo("rojos_registro_activo"):
             return 0
-        cerrados = db.execute(
-            """
-            update avisos_rojos a
-               set estado = 'caducado', cierre_motivo = 'descartado', cerrado_at = %s,
-                   recordatorio_reservado_at = null, actualizado_at = now()
-              from prospects p
-             where a.estado = 'abierto' and p.id = a.prospect_id and p.state = 'descartado'
-            """,
-            (momento,),
-        )
-        cerrados += db.execute(
-            """
-            update avisos_rojos a
-               set estado = 'atendido', cierre_motivo = 'respuesta_detectada',
-                   cerrado_at = %s, recordatorio_reservado_at = null, actualizado_at = now()
-              from dm_rastro r
-             where a.estado = 'abierto' and r.prospect_id = a.prospect_id
-               and (
-                    (r.ultimo_de = 'dueno'
-                     and to_timestamp(r.ultimo_ts::numeric) > a.publicado_at)
-                    or (a.de_dms and (
-                        r.ultimo_de = 'dueno'
-                        or r.respondido_con_emoji
-                        or r.respondido_a_mano_hasta >= to_timestamp(r.ultimo_ts::numeric)))
-               )
-            """,
-            (momento,),
-        )
-        cerrados += db.execute(
-            """
-            update avisos_rojos
-               set estado = 'caducado', cierre_motivo = 'caducado', cerrado_at = %s,
-                   recordatorio_reservado_at = null, actualizado_at = now()
-             where estado = 'abierto' and publicado_at < %s - make_interval(days => %s)
-            """,
-            (momento, momento, ajuste("rojos_caducan_dias")),
-        )
-        db.execute(
-            """
-            update avisos_rojos
-               set recordatorios = recordatorios + 1,
-                   ultimo_recordatorio_at = recordatorio_reservado_at,
-                   recordatorio_reservado_at = null, recordatorio_intentos = 0,
-                   actualizado_at = now()
-             where estado = 'abierto'
-               and recordatorio_reservado_at < %s - make_interval(mins => %s)
-            """,
-            (momento, RESERVA_MINUTOS),
-        )
-        return cerrados
+        cerrados = _cerrar_contactados(momento) + _cerrar_contestados(momento, dueno)
+        return cerrados + _barrer(momento)
     except Exception:
         logger.exception("rojos: la pasada de cierre falló; se reintenta en la siguiente")
         return 0
+
+
+def _cerrar_contactados(momento: datetime) -> int:
+    """La regla 2 de `barrer`. Va aparte y no lanza: una columna que faltara (0059 sin
+    aplicar) no puede llevarse por delante el resto de la pasada."""
+    try:
+        return db.execute(
+            """
+            update avisos_rojos a
+               set estado = 'atendido', cierre_motivo = 'contactado', cerrado_at = %s,
+                   recordatorio_reservado_at = null, actualizado_at = now()
+              from prospects p
+             where a.estado = 'abierto' and p.id = a.prospect_id
+               and p.state in ('contactado', 'cliente')
+               and a.persona_estado is not null and a.persona_estado <> p.state::text
+            """,
+            (momento,),
+        )
+    except Exception:
+        logger.exception("rojos: no se pudo cerrar lo marcado contactado por otro camino")
+        return 0
+
+
+# De qué mensaje del club salió cada aviso rojo abierto de canal, por los tres caminos
+# que publican uno: la alerta de una señal (`message_signals`), la mención de un lead
+# caliente (`eventos_canal`) y el aviso de un hilo o una mención que espera
+# (`seguimiento_canal`, que no guarda dónde avisó: se llega por la persona). Solo ids y
+# `ts`, nunca texto. `desde` es a partir de cuándo cuenta una respuesta suya: en los dos
+# primeros, cualquier cosa posterior al mensaje; en el tercero además posterior al aviso
+# (se avisó justo porque hasta entonces no había contestado). `suelta` dice que es una
+# mención, donde también vale que escribiera después en el canal, fuera de un hilo.
+_SQL_ORIGEN = """
+    select a.id, ms.channel_id, ms.ts, 0::numeric as desde, false as suelta
+      from avisos_rojos a
+      join prospects p on p.id = a.prospect_id
+      join message_signals ms
+        on ms.alerta_channel_id = a.channel_id and ms.alerta_ts = a.message_ts
+      join slack_messages sm
+        on sm.channel_id = ms.channel_id and sm.ts = ms.ts and sm.user_id = p.slack_user_id
+     where a.estado = 'abierto' and not a.de_dms and a.tipo = 'pidieron'
+    union all
+    select a.id, e.channel_id, e.ts, 0::numeric, true
+      from avisos_rojos a
+      join prospects p on p.id = a.prospect_id
+      join eventos_canal e
+        on e.aviso_channel_id = a.channel_id and e.aviso_ts = a.message_ts
+       and e.tipo = 'mencion' and e.slack_user_id = p.slack_user_id
+     where a.estado = 'abierto' and not a.de_dms and a.tipo = 'mencion'
+    union all
+    select a.id, sc.channel_id, sc.pendiente_ts,
+           extract(epoch from a.publicado_at)::numeric, sc.tipo = 'mencion'
+      from avisos_rojos a
+      join prospects p on p.id = a.prospect_id
+      join slack_messages pm on pm.user_id = p.slack_user_id
+      join seguimiento_canal sc
+        on sc.channel_id = pm.channel_id and sc.pendiente_ts = pm.ts
+       and sc.avisado_at is not null
+     where a.estado = 'abierto' and not a.de_dms and a.tipo in ('hilo', 'mencion')
+"""
+
+
+def _cerrar_contestados(momento: datetime, dueno: str | None) -> int:
+    """La regla 4 de `barrer`. Va aparte y no lanza, como `_cerrar_contactados`."""
+    quien = dueno.strip().upper() if isinstance(dueno, str) else ""
+    if not _QUIEN_PULSO.match(quien):
+        return 0
+    try:
+        return db.execute(
+            f"""
+            with origen as ({_SQL_ORIGEN})
+            update avisos_rojos a
+               set estado = 'atendido', cierre_motivo = 'respuesta_detectada',
+                   cerrado_at = %(ahora)s, recordatorio_reservado_at = null,
+                   actualizado_at = now()
+              from origen o
+              join slack_messages m on m.channel_id = o.channel_id and m.ts = o.ts
+             where a.id = o.id and a.estado = 'abierto'
+               and exists (
+                   select 1 from slack_messages r
+                    where r.channel_id = o.channel_id and r.user_id = %(dueno)s
+                      and r.ts::numeric > greatest(o.ts::numeric, o.desde)
+                      and (coalesce(r.thread_ts, r.ts) = coalesce(m.thread_ts, m.ts)
+                           or (o.suelta
+                               and (m.thread_ts is null or m.thread_ts = m.ts)
+                               and (r.thread_ts is null or r.thread_ts = r.ts))))
+            """,
+            {"ahora": momento, "dueno": quien},
+        )
+    except Exception:
+        logger.exception("rojos: no se pudo cerrar lo ya contestado en el club")
+        return 0
+
+
+def origenes(aviso_ids: Iterable[str]) -> dict[str, dict]:
+    """De qué mensaje del club salió cada uno de esos avisos (los abiertos y de canal):
+    `{id del aviso: {channel_id, ts, clave_ts, en_hilo, suelta}}`, con lo justo para
+    preguntarle a Slack en vivo si ya se contestó (`seguimiento_canal.contestado`). Si
+    un aviso tiene varios (un hilo re-avisado), el más reciente. Los que no tienen
+    origen conocido (una tarjeta de research) no están. Lanza si la base falla."""
+    ids = [str(i) for i in aviso_ids]
+    if not ids:
+        return {}
+    filas = db.fetch_all(
+        f"""
+        select distinct on (o.id) o.id::text as id, o.channel_id, o.ts, o.suelta,
+               coalesce(m.thread_ts, m.ts) as clave_ts,
+               (m.thread_ts is not null and m.thread_ts <> m.ts) as en_hilo
+          from ({_SQL_ORIGEN}) o
+          join slack_messages m on m.channel_id = o.channel_id and m.ts = o.ts
+         where o.id = any(%s::uuid[])
+         order by o.id, o.ts::numeric desc
+        """,
+        (ids,),
+    )
+    return {fila["id"]: fila for fila in filas}
+
+
+def _barrer(momento: datetime) -> int:
+    """Las reglas de `barrer` que estaban desde 0055 (1, 3, 5 y 6). Lanza si la base
+    falla: `barrer` lo recoge."""
+    cerrados = db.execute(
+        """
+        update avisos_rojos a
+           set estado = 'caducado', cierre_motivo = 'descartado', cerrado_at = %s,
+               recordatorio_reservado_at = null, actualizado_at = now()
+          from prospects p
+         where a.estado = 'abierto' and p.id = a.prospect_id and p.state = 'descartado'
+        """,
+        (momento,),
+    )
+    cerrados += db.execute(
+        """
+        update avisos_rojos a
+           set estado = 'atendido', cierre_motivo = 'respuesta_detectada',
+               cerrado_at = %s, recordatorio_reservado_at = null, actualizado_at = now()
+          from dm_rastro r
+         where a.estado = 'abierto' and r.prospect_id = a.prospect_id
+           and (
+                (r.ultimo_de = 'dueno'
+                 and to_timestamp(r.ultimo_ts::numeric) > a.publicado_at)
+                or (a.de_dms and (
+                    r.ultimo_de = 'dueno'
+                    or r.respondido_con_emoji
+                    or r.respondido_a_mano_hasta >= to_timestamp(r.ultimo_ts::numeric)))
+           )
+        """,
+        (momento,),
+    )
+    cerrados += db.execute(
+        """
+        update avisos_rojos
+           set estado = 'caducado', cierre_motivo = 'caducado', cerrado_at = %s,
+               recordatorio_reservado_at = null, actualizado_at = now()
+         where estado = 'abierto' and publicado_at < %s - make_interval(days => %s)
+        """,
+        (momento, momento, ajuste("rojos_caducan_dias")),
+    )
+    db.execute(
+        """
+        update avisos_rojos
+           set recordatorios = recordatorios + 1,
+               ultimo_recordatorio_at = recordatorio_reservado_at,
+               recordatorio_reservado_at = null, recordatorio_intentos = 0,
+               actualizado_at = now()
+         where estado = 'abierto'
+           and recordatorio_reservado_at < %s - make_interval(mins => %s)
+        """,
+        (momento, RESERVA_MINUTOS),
+    )
+    return cerrados
 
 
 # ---------------------------------------------------------------------------------
@@ -558,6 +798,14 @@ def historial(prospect_id: object) -> dict:
     - `resultado`, `resultado_at`: el último resultado que se dijo (uno de `RESULTADOS`;
       su texto visible está en `ETIQUETAS_RESULTADO`).
 
+    **Solo lo que no es privado.** Esto acaba en una tarjeta del canal principal (y en
+    el prompt de su sugerencia), así que NO cuenta lo que salió de los mensajes directos
+    de AG: ni los contactos `de_dms` de `resultados_contacto` (su resultado y su fecha
+    solo constan en el canal privado), ni un "Contacted" pulsado sobre una línea de
+    conversación por DM o dentro del canal privado (`conversacion = 'dm:…'` o
+    `privado` en el ledger). Si lo único que hay es privado, aquí no hay historia, y
+    quien pregunta sigue sus reglas de siempre.
+
     Lanza si la base falla."""
     vacio = {"contactado_at": None, "resultado": None, "resultado_at": None}
     persona = _uuid(prospect_id)
@@ -568,19 +816,41 @@ def historial(prospect_id: object) -> dict:
         select greatest(
                  (select max(created_at) from agent_actions
                    where prospect_id = %(p)s::uuid and action = 'boton_pulsado'
-                     and payload->>'accion' = 'contactado'),
+                     and payload->>'accion' = 'contactado'
+                     and coalesce(payload->>'conversacion', '') not like 'dm:%%'
+                     and coalesce(payload->>'privado', '') <> 'true'),
                  (select max(contactado_at) from resultados_contacto
-                   where prospect_id = %(p)s::uuid)) as contactado_at,
+                   where prospect_id = %(p)s::uuid and not de_dms)) as contactado_at,
                r.resultado, r.resultado_at
           from (select 1) uno
           left join lateral (
                 select resultado, resultado_at from resultados_contacto
-                 where prospect_id = %(p)s::uuid and resultado is not null
+                 where prospect_id = %(p)s::uuid and resultado is not null and not de_dms
                  order by resultado_at desc nulls last limit 1) r on true
         """,
         {"p": persona},
     )
     return {**vacio, **(fila or {})}
+
+
+# Qué "Contacted" (`x`, una fila de `resultados_contacto`) corresponde a un aviso rojo
+# (`a`): el de esa persona, pulsado después de salir el aviso y antes de que saliera
+# otro aviso suyo posterior al cierre de este (ese contacto ya es del aviso nuevo). Es
+# lo que usan el marcador y el cierre del día, en vez de `aviso_rojo_id`, que solo
+# guarda UN aviso: un "Contacted" cierra todos los avisos abiertos de la persona, y
+# también cuenta para el que el sistema ya había cerrado al verle contestar.
+SQL_CONTACTO_DEL_AVISO = """
+    x.prospect_id = a.prospect_id
+    and x.contactado_at >= a.publicado_at
+    and not exists (
+        select 1 from avisos_rojos b
+         where b.prospect_id = a.prospect_id and b.id <> a.id
+           and b.publicado_at > coalesce(a.cerrado_at, a.publicado_at)
+           and b.publicado_at <= x.contactado_at)
+"""
+# Los cierres tras los que un "Contacted" sigue siendo el contacto de ese aviso: el
+# botón mismo, y lo que el sistema o él dijeron antes ("ya contestó").
+MOTIVOS_CON_CONTACTO = (CONTACTADO, RESPONDIDO, RESPUESTA_DETECTADA)
 
 
 # ---------------------------------------------------------------------------------

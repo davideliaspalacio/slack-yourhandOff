@@ -179,12 +179,11 @@ def test_several_people_on_one_card_get_one_reminder(activo):
     )
 
 
-def test_an_alert_without_a_file_is_still_reminded_without_a_name(activo):
-    rojo(None, ny(10), tipo=prioridad.PIDIERON)
-    assert pasada(ny(10, 30)) == 1
-    assert (
-        "This alert has been open for 30 minutes and nobody has acted on it." in textos(activo)[0]
-    )
+def test_an_alert_without_a_file_is_never_reminded(activo):
+    """Sin ficha no hay botón que lo cierre: no se apunta, y nadie insiste sobre él."""
+    assert rojo(None, ny(10), tipo=prioridad.PIDIERON) is None
+    assert pasada(ny(10, 30)) == 0
+    assert activo.posted == []
 
 
 def test_a_profile_name_cannot_break_the_message(activo):
@@ -420,6 +419,15 @@ def escalados(fake):
     return [t for t in textos(fake) if f"<@{SEGUNDA}>" in t]
 
 
+def ya_recordado(aviso, cuando):
+    """Como si su primer recordatorio hubiera salido en `cuando`: sin uno, no se escala."""
+    db.execute(
+        "update avisos_rojos set recordatorios = 1, ultimo_recordatorio_at = %s where id = %s",
+        (cuando, aviso),
+    )
+    return aviso
+
+
 def test_after_the_configured_hours_a_second_person_is_tagged_in_the_thread_once(activo):
     ajuste("rojos_escalar_a", SEGUNDA)
     aviso = rojo(persona(), ny(9))
@@ -446,6 +454,7 @@ def test_the_hours_before_escalating_come_from_settings(activo):
     ajuste("rojos_escalar_a", SEGUNDA)
     ajuste("rojos_escalar_horas", 1)
     rojo(persona(), ny(9))
+    pasada(ny(9, 30))
     pasada(ny(10))
     assert len(escalados(activo)) == 1
 
@@ -477,6 +486,7 @@ def test_an_alert_handled_in_time_is_never_escalated(activo):
 def test_a_snoozed_alert_is_not_escalated_until_the_snooze_ends(activo):
     ajuste("rojos_escalar_a", SEGUNDA)
     aviso = rojo(persona(), ny(9))
+    pasada(ny(9, 30))
     clic(aviso, ny(12, 30))
     pasada(ny(13, 30))
     assert escalados(activo) == []
@@ -487,7 +497,7 @@ def test_a_snoozed_alert_is_not_escalated_until_the_snooze_ends(activo):
 def test_an_escalation_that_slack_rejects_is_lost_not_repeated(activo):
     ajuste("rojos_escalar_a", SEGUNDA)
     ajuste("rojos_recordatorios_minutos", [600])
-    aviso = rojo(persona(), ny(9))
+    aviso = ya_recordado(rojo(persona(), ny(9)), ny(9, 30))
     activo.errores[PRINCIPAL] = RuntimeError("slack caído")
     assert pasada(ny(13)) == 0
     assert fila(aviso)["escalado_at"] is not None
@@ -522,7 +532,7 @@ def test_the_sms_is_off_by_default(activo, twilio):
 def test_with_its_flag_on_he_gets_one_sms_per_alert(activo, twilio):
     ajuste("rojos_escalar_sms", True)
     ajuste("rojos_recordatorios_minutos", [600])
-    aviso = rojo(persona(), ny(9))
+    aviso = ya_recordado(rojo(persona(), ny(9)), ny(9, 30))
     assert pasada(ny(12, 59)) == 0
     assert pasada(ny(13)) == 1
     assert twilio == [
@@ -546,8 +556,8 @@ def test_the_sms_respects_the_daily_cap_without_spending_the_escalation(activo, 
     ajuste("rojos_escalar_sms", True)
     ajuste("rojos_recordatorios_minutos", [600])
     ajuste("sms_por_dia", 1)
-    ada = rojo(persona(), ny(9))
-    bo = rojo(persona("UBO", "Bo Chen"), ny(9), ts="1700000000.000002")
+    ada = ya_recordado(rojo(persona(), ny(9)), ny(9, 30))
+    bo = ya_recordado(rojo(persona("UBO", "Bo Chen"), ny(9), ts="1700000000.000002"), ny(9, 30))
     assert pasada(ny(13)) == 1
     assert len(twilio) == 1
     # El segundo no cabía hoy: no se gasta, y sale mañana si sigue abierto.
@@ -561,7 +571,7 @@ def test_the_sms_respects_its_own_hours(activo, twilio):
     ajuste("rojos_escalar_sms", True)
     ajuste("rojos_recordatorios_minutos", [600])
     ajuste("sms_hora_inicio", 14)
-    aviso = rojo(persona(), ny(9))
+    aviso = ya_recordado(rojo(persona(), ny(9)), ny(9, 30))
     assert pasada(ny(13)) == 0
     assert twilio == [] and fila(aviso)["sms_at"] is None
     assert pasada(ny(14)) == 1
@@ -577,7 +587,7 @@ def test_the_sms_respects_the_kill_switch(activo, twilio):
 def test_a_failed_sms_is_lost_not_repeated(activo, twilio, monkeypatch):
     ajuste("rojos_escalar_sms", True)
     ajuste("rojos_recordatorios_minutos", [600])
-    aviso = rojo(persona(), ny(9))
+    aviso = ya_recordado(rojo(persona(), ny(9)), ny(9, 30))
 
     def boom(to, body):
         raise RuntimeError("twilio caído con el número +15551111111 dentro")
@@ -715,10 +725,10 @@ def test_one_card_failing_does_not_take_the_others_with_it(activo, monkeypatch):
     rojo(persona("UBO", "Bo Chen"), ny(10), ts="1700000000.000002")
     real = recordatorios_rojos._recordar
 
-    def a_veces(grupo, ahora):
+    def a_veces(grupo, ahora, *resto):
         if grupo[0]["message_ts"] == TS:
             raise RuntimeError("algo raro con este")
-        return real(grupo, ahora)
+        return real(grupo, ahora, *resto)
 
     monkeypatch.setattr(recordatorios_rojos, "_recordar", a_veces)
     assert pasada(ny(10, 30)) == 1
@@ -801,12 +811,14 @@ def test_a_pass_is_capped(activo, monkeypatch):
 
 def test_the_worker_loop_runs_both_passes_and_survives_either_failing(conn, monkeypatch):
     llamadas = []
-    monkeypatch.setattr(loop.recordatorios_rojos, "pasada", lambda: llamadas.append("r") or 1)
+    monkeypatch.setattr(
+        loop.recordatorios_rojos, "pasada", lambda reader=None: llamadas.append("r") or 1
+    )
     monkeypatch.setattr(loop.cierre_dia_rojos, "publicar", lambda: llamadas.append("c") or 1)
     loop._rojos_recordatorios()
     assert llamadas == ["r", "c"]
 
-    monkeypatch.setattr(loop.recordatorios_rojos, "pasada", lambda: 1 / 0)
+    monkeypatch.setattr(loop.recordatorios_rojos, "pasada", lambda reader=None: 1 / 0)
     loop._rojos_recordatorios()
     assert llamadas == ["r", "c", "c"]
     monkeypatch.setattr(loop.cierre_dia_rojos, "publicar", lambda: 1 / 0)
@@ -846,10 +858,10 @@ def agotar(aviso):
 def test_an_alert_whose_reminders_ran_out_shows_as_red_still_open_in_the_brief(activo):
     pid, otra = persona(), persona("UBO", "Bo Chen")
     aviso = rojo(pid, ny(10))
-    assert recordatorios_rojos.sin_atender() == (set(), set())
+    assert recordatorios_rojos.sin_atender(ny(10, 5)) == (set(), set())
     agotar(aviso)
-    assert recordatorios_rojos.sin_atender() == ({pid}, set())
-    marcada, sin_marca = resumen_prioridad._marcar_rojos([item(pid), item(otra)])
+    assert recordatorios_rojos.sin_atender(ny(9, dia=10)) == ({pid}, set())
+    marcada, sin_marca = resumen_prioridad._marcar_rojos([item(pid), item(otra)], ny(9, dia=10))
     assert marcada.pintar() == "• 🔴 _red, still open_ · *Ada Ruiz* — Acme · today"
     assert sin_marca.pintar() == "• *Ada Ruiz* — Acme · today"
     assert (marcada.nivel, marcada.menu) == (prioridad.AHORA, item(pid).menu)
@@ -862,7 +874,7 @@ def test_while_reminders_are_still_coming_the_brief_line_is_not_marked(activo):
     pid = persona()
     rojo(pid, ny(10))
     pasada(ny(10, 30))
-    (linea,) = resumen_prioridad._marcar_rojos([item(pid)])
+    (linea,) = resumen_prioridad._marcar_rojos([item(pid)], ny(10, 45))
     assert "red, still open" not in linea.pintar()
 
 
@@ -884,7 +896,9 @@ def test_a_dm_alert_only_marks_the_line_that_goes_to_the_private_channel(activo)
 
 
 def test_marking_the_brief_can_never_cost_the_brief(activo, monkeypatch):
-    monkeypatch.setattr(resumen_prioridad.recordatorios_rojos, "sin_atender", lambda: 1 / 0)
+    monkeypatch.setattr(
+        resumen_prioridad.recordatorios_rojos, "filas_sin_atender", lambda ahora=None: 1 / 0
+    )
     items = [item(persona())]
     assert resumen_prioridad._marcar_rojos(items) is items
     assert resumen_prioridad.pendientes(ny(10)) == []
