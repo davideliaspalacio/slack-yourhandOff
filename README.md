@@ -72,13 +72,37 @@ si OpenAI los cambia o se cambia de modelo, hay que actualizarlos aquí.
 ### Para todo el equipo: MCP remoto
 
 Además del servidor local (arriba, solo para quien tiene el repo), el servicio web
-sirve un MCP en `/mcp`. Cada persona lo conecta desde su Claude con *Add custom
-connector*: pega la URL, pulsa *Connect* y entra con el correo y la contraseña del panel
-(OAuth 2.1, migración `0026`; los tokens pegados a mano de `0023` siguen valiendo para
-Claude Code en la terminal). Seis herramientas leen y seis cambian estados, notas de
-research, umbrales y los canales vigilados (con el mismo control que el panel, firmadas y
-con tope diario). Las conexiones se ven y se cortan en Settings → *Connect your Claude*.
-Guía para el equipo: [`docs/mcp-remoto.md`](docs/mcp-remoto.md).
+sirve un MCP en `/mcp` para que el asistente de IA de una persona (Claude, ChatGPT, Grok
+o cualquier cliente MCP) le pregunte al agente y actúe sobre lo que encontró. Todo lo que
+ve el asistente y la persona está en inglés: nombres de herramientas, parámetros,
+respuestas, errores y la página de entrada.
+
+- **Quién entra:** solo las cuentas de la lista de acceso del MCP (hoy dos: AG y quien
+  desarrolla). Tener usuario del panel ya no basta. La lista se pone a mano en
+  producción y no hay ningún correo real en el repo.
+- **Cómo se conecta:** se añade un conector con la URL (Settings → *Connect your AI
+  assistant* → *Copy URL*) y se entra con el correo y la contraseña del panel (OAuth 2.1,
+  migración `0026`). Para los clientes que piden un token en vez de abrir una página,
+  *Connect by hand instead* → *Create token* (`0023`) y la cabecera
+  `Authorization: Bearer`.
+- **Nueve herramientas leen:** `get_attention_list` (qué hay pendiente: avisos rojos,
+  respuestas, leads, presentaciones), `find_people`, `get_person`, `list_signals`,
+  `list_hiring_companies`, `get_weekly_scoreboard`, `get_event_shortlist`,
+  `list_channels` y `get_agent_status`.
+- **Diez cambian algo**, lo mismo que los botones de Slack y el panel:
+  `mark_contacted`, `mark_replied`, `discard_person`, `snooze_alert`, `add_note`,
+  `update_research_info`, `research_person_again`, `set_person_status`,
+  `set_channel_watch` y `log_event_meeting`. Cada cambio queda firmado con el correo de
+  quien lo pidió y hay un tope diario.
+- **Lo que no hace nunca:** enviar un mensaje o publicar en ningún Slack, borrar, tocar
+  los topes de gasto o la parada de emergencia, ni cambiar ajustes (eso es Settings).
+- **Mensajes directos:** lo que sale de los DMs solo lo ven los correos de
+  `dm_historial_emails`; el texto de un DM no sale nunca. Las respuestas viajan al
+  proveedor de la IA que cada uno conecta.
+
+Las conexiones se ven y se cortan en Settings → *Connect your AI assistant*
+(*Disconnect*, *Revoke*). Guía para el equipo, en inglés:
+[`docs/mcp-remoto.md`](docs/mcp-remoto.md).
 
 ## Research desde la terminal
 
@@ -221,7 +245,7 @@ Las migraciones no se aplican al desplegar: se suben con `supabase db push`.
 | `DATABASE_URL` | Sí | Cadena **Session pooler** de Supabase Cloud (*Connect* en el panel). La conexión directa no funciona en redes solo IPv4. |
 | `OPENAI_API_KEY` | Sí | Clave de producción, no la de desarrollo. |
 | `SLACK_USER_TOKEN` | No | Token `xoxp` de solo lectura. Opcional: se puede pegar en Settings del panel, y el valor del panel gana sobre este. Sin ninguno de los dos, el worker explica qué falta y sale. |
-| `SLACK_CHANNEL_IDS` | No | IDs de canal separados por comas. Opcional: se editan en Settings del panel (Watched channels) -- o desde Claude, con `canal_agregar` / `canal_quitar` -- y el valor de la base gana; sin ninguno de los dos, el worker explica qué falta y sale. |
+| `SLACK_CHANNEL_IDS` | No | IDs de canal separados por comas. Opcional: se editan en Settings del panel (Watched channels) -- o desde el asistente de IA, con `set_channel_watch` -- y el valor de la base gana; sin ninguno de los dos, el worker explica qué falta y sale. |
 | `SERPER_API_KEY` | Sí, salvo que se despliegue SearXNG | `SEARXNG_URL` apunta por defecto a `127.0.0.1`, que en Railway no existe: sin Serper no hay búsqueda. |
 | `HANDOFF_ALERT_WEBHOOK_URL` | Recomendada | Sin ella los avisos solo quedan en los logs. |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | No | Sin ellas no hay trazas; el gasto se registra igual. |
@@ -539,8 +563,9 @@ lo que llevaba días esperando. Un mismo hilo o mención interrumpe como mucho
 
 El panel lo muestra en la ficha de la persona (sección **Conversation**) y marca
 en **Today** a quien espera respuesta; los umbrales y el interruptor se editan en
-Settings. La herramienta MCP de lectura `seguimientos_pendientes` responde "¿a
-quién le debo respuesta?".
+Settings. La herramienta MCP de lectura `get_attention_list` (con
+`section="replies"`) responde "¿a quién le debo respuesta?"; lo que sale de los mensajes
+directos solo lo ven los correos de `dm_historial_emails`.
 
 ## Prioridad de los avisos y resumen del día
 
