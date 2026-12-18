@@ -34,18 +34,20 @@ HERRAMIENTAS_LECTURA = {
     "list_channels",
     "get_agent_status",
 }
-# Las de escritura las dice su módulo (`mcp_escritura.HERRAMIENTAS`). INTEGRACIÓN: hasta
-# que esa rama se fusione el módulo aún no exporta la tupla y el servidor registra las de
-# hoy, con sus nombres viejos (`mcp_remoto.ESCRITURA_TRANSITORIA`). Al fusionar, esta
-# segunda mitad se queda vacía sola y se puede borrar junto con aquella lista.
-ESCRITURA_TRANSITORIA = (
-    set()
-    if hasattr(mcp_escritura, "HERRAMIENTAS")
-    else set(getattr(mcp_remoto, "ESCRITURA_TRANSITORIA", ()))
-)
+# Las de escritura, también a mano: las mismas que registra `mcp_escritura.HERRAMIENTAS`
+# (su forma y su único camino se prueban en `test_mcp_escritura.py`).
 HERRAMIENTAS_ESCRITURA = {
-    h.__name__ for h in getattr(mcp_escritura, "HERRAMIENTAS", ())
-} | ESCRITURA_TRANSITORIA
+    "mark_contacted",
+    "mark_replied",
+    "discard_person",
+    "snooze_alert",
+    "add_note",
+    "update_research_info",
+    "research_person_again",
+    "set_person_status",
+    "set_channel_watch",
+    "log_event_meeting",
+}
 
 # Quién llama. Solo el primero está en `dm_historial_emails`.
 VE = "ag@example.com"
@@ -401,8 +403,7 @@ async def _salidas(datos_, correo) -> list[tuple[str, dict]]:
 
 async def test_the_server_exposes_only_the_whitelisted_tools():
     expuestas = {t.name for t in await mcp_remoto.mcp.list_tools()}
-    escritura = {h.__name__ for h in getattr(mcp_escritura, "HERRAMIENTAS", ())}
-    lectura = expuestas - escritura - ESCRITURA_TRANSITORIA
+    lectura = expuestas - {h.__name__ for h in mcp_escritura.HERRAMIENTAS}
     assert lectura == HERRAMIENTAS_LECTURA, (
         f"herramientas fuera de la lista blanca: {lectura - HERRAMIENTAS_LECTURA}; "
         f"o ausentes: {HERRAMIENTAS_LECTURA - lectura}"
@@ -412,19 +413,14 @@ async def test_the_server_exposes_only_the_whitelisted_tools():
     assert expuestas - HERRAMIENTAS_LECTURA == HERRAMIENTAS_ESCRITURA
 
 
-def test_the_transitional_write_names_are_only_used_until_the_write_module_exports_its_list():
-    """INTEGRACIÓN: con `mcp_escritura.HERRAMIENTAS` ya no se registra nada por su
-    nombre viejo."""
-    if hasattr(mcp_escritura, "HERRAMIENTAS"):
-        assert ESCRITURA_TRANSITORIA == set()
-        assert {h.__name__ for h in mcp_remoto._escrituras} == HERRAMIENTAS_ESCRITURA
-    else:
-        assert ESCRITURA_TRANSITORIA == {h.__name__ for h in mcp_remoto._escrituras}
+def test_the_write_tools_registered_are_exactly_the_ones_the_write_module_exports():
+    assert {h.__name__ for h in mcp_remoto._escrituras} == HERRAMIENTAS_ESCRITURA
+    assert not hasattr(mcp_remoto, "ESCRITURA_TRANSITORIA")
 
 
 async def test_the_server_is_named_in_english_and_no_old_name_survives():
     assert mcp_remoto.mcp.name == "Handoff Sales Agent"
-    expuestas = {t.name for t in await mcp_remoto.mcp.list_tools()} - ESCRITURA_TRANSITORIA
+    expuestas = {t.name for t in await mcp_remoto.mcp.list_tools()}
     viejas = {
         "personas_buscar",
         "persona_ver",
@@ -435,6 +431,12 @@ async def test_the_server_is_named_in_english_and_no_old_name_survives():
         "canales_disponibles",
         "resumen_costes",
         "estado_sistema",
+        "persona_cambiar_estado",
+        "persona_ayudar_research",
+        "persona_reinvestigar",
+        "ajustar_umbral",
+        "canal_agregar",
+        "canal_quitar",
     }
     assert not expuestas & viejas
 
@@ -443,9 +445,7 @@ async def test_every_schema_is_one_any_assistant_can_read():
     """Grok, ChatGPT y Gemini aceptan un subconjunto: nombres cortos en minúsculas, un
     objeto plano de cadenas, enteros y booleanos, sin uniones ni referencias, y cada
     parámetro con su descripción."""
-    herramientas = [
-        t for t in await mcp_remoto.mcp.list_tools() if t.name not in ESCRITURA_TRANSITORIA
-    ]
+    herramientas = await mcp_remoto.mcp.list_tools()
     assert len(herramientas) >= len(HERRAMIENTAS_LECTURA)
     for t in herramientas:
         assert re.fullmatch(r"[a-z][a-z0-9_]{0,39}", t.name), t.name
@@ -517,7 +517,7 @@ async def test_the_local_dangerous_tools_are_not_in_the_remote_server():
     expuestas = {t.name for t in await mcp_remoto.mcp.list_tools()}
     assert not expuestas & {"investigar_persona", "buscar_decisor", "buscar_web", "leer_sitio"}
     # Ni nada que suene a mandar, publicar, borrar o gastar.
-    for nombre in expuestas - ESCRITURA_TRANSITORIA:
+    for nombre in expuestas:
         assert not re.search(r"send|post|publish|delete|remove|generate|budget|kill", nombre)
 
 

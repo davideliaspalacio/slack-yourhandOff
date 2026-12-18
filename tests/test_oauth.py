@@ -1191,8 +1191,8 @@ def test_a_write_from_an_oauth_connection_is_signed_with_the_persons_email(cli):
                 "id": 1,
                 "method": "tools/call",
                 "params": {
-                    "name": "persona_cambiar_estado",
-                    "arguments": {"id_o_slack_user_id": "U1", "estado": "contactado"},
+                    "name": "mark_contacted",
+                    "arguments": {"person": "U1"},
                 },
             }
         ),

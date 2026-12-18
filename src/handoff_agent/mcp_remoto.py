@@ -2065,28 +2065,9 @@ def get_agent_status(
 
 
 # --- Escritura: las funciones viven en mcp_escritura.py; aquí solo se registran. ---
-#
-# INTEGRACIÓN (para quien fusione las ramas): el contrato es que `mcp_escritura` exporta
-# `HERRAMIENTAS`, la tupla de sus herramientas en inglés, y aquí se registran todas.
-# Mientras esa rama no esté fusionada el módulo todavía no la exporta, y se registran
-# las de HOY por su nombre (en español). En cuanto exista `HERRAMIENTAS`, esta lista
-# transitoria deja de usarse: bórrala, junto con `ESCRITURA_TRANSITORIA` en
-# `tests/test_mcp_remoto.py`.
-ESCRITURA_TRANSITORIA = (
-    "persona_cambiar_estado",
-    "persona_ayudar_research",
-    "persona_reinvestigar",
-    "ajustar_umbral",
-    "canal_agregar",
-    "canal_quitar",
-)
+# `mcp_escritura.HERRAMIENTAS` es la única fuente: lo que no esté en esa tupla no se
+# registra, y la lista blanca de los tests obliga a decidir cada alta a conciencia.
 _ESCRIBE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-_escrituras = getattr(mcp_escritura, "HERRAMIENTAS", None)
-if _escrituras is None:
-    _escrituras = tuple(
-        getattr(mcp_escritura, nombre)
-        for nombre in ESCRITURA_TRANSITORIA
-        if hasattr(mcp_escritura, nombre)
-    )
+_escrituras = mcp_escritura.HERRAMIENTAS
 for _h in _escrituras:
     mcp.tool(title=_h.__name__.replace("_", " ").capitalize(), annotations=_ESCRIBE)(_h)
