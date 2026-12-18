@@ -175,7 +175,7 @@ def llamada_mcp(cli, token):
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "resumen_costes", "arguments": {}},
+                "params": {"name": "get_agent_status", "arguments": {}},
             }
         ),
         headers={**HEADERS_MCP, "Authorization": f"Bearer {token}"},
