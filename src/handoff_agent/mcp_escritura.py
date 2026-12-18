@@ -1,10 +1,13 @@
-"""Herramientas de ESCRITURA del MCP remoto: cambiar un estado, ayudar al research,
-volver a investigar, ajustar un umbral y gestionar los canales vigilados. El mismo
-control que tiene el panel, y nada más.
+"""Herramientas de ESCRITURA del MCP remoto: lo que una persona del equipo puede hacer,
+de viva voz, sobre lo que el agente encontró. Marcar a alguien como contactado y decir
+cómo fue, decir que ya contestó, descartar, posponer un aviso rojo, apuntar una nota,
+corregir lo que el research no supo, volver a investigar, marcar un cliente, cambiar
+los canales vigilados y apuntar con quién habló en un evento. Lo mismo que los botones
+de Slack y el panel, y nada más.
 
 Se registran en `mcp_remoto.py` junto a las de lectura (que siguen sin poder escribir:
-corren en una transacción `READ ONLY`). Aquí cada herramienta pasa por `_escribir`, el
-único camino a la base, que impone en este orden:
+corren en una transacción `READ ONLY`) a partir de `HERRAMIENTAS`. Aquí cada una pasa por
+`_escribir`, el único camino a la base, que impone en este orden:
 
 1. Quién llama. La identidad (correo y sufijo del token) la fija la puerta
    (`mcp_identidad`); sin ella la herramienta falla antes de tocar nada.
@@ -13,95 +16,84 @@ corren en una transacción `READ ONLY`). Aquí cada herramienta pasa por `_escri
 3. El tope diario de escrituras por persona (`mcp_escrituras_por_dia`), aparte del tope
    general de llamadas. Un candado de la base serializa a quien llama dos veces a la vez,
    así que no se cuela ninguna por encima.
-4. La escritura, que la hace una función SQL `mcp_*` (migraciones 0024 y 0025) con el
-   correo como primer argumento. Replican las validaciones del panel (las de research
-   comparten código con `panel_ayudar_research`, y las de los canales con
-   `panel_guardar_canales`). Nada de SQL de escritura vive aquí salvo la auditoría.
+4. La escritura, que la hace una función SQL `mcp_*` (migraciones 0024, 0025 y 0062) con
+   el correo como primer argumento. Replican lo que hacen el panel y los botones de
+   Slack, sentencia a sentencia. Nada de SQL de escritura vive aquí salvo la auditoría.
 5. La auditoría: una fila `mcp_escritura` en `agent_actions` con quién, qué herramienta y
    el antes y el después. Va en LA MISMA transacción que el cambio: o quedan las dos cosas
    o ninguna. Nunca lleva el token (esta capa ni siquiera lo conoce).
 
-Los canales vigilados tienen una regla más que el panel no necesitaba: el canal donde el
-bot publica las tarjetas no puede entrar en la lista (también lo impide
-`delivery/slack_writer.py`). Vive en el entorno del worker, así que viaja a la función SQL
-como argumento, y se comprueba en los dos sitios.
+Dos cosas más que valen para todas:
 
-Lo que NO hay y no debe haber: borrar, tocar `kill_switch` ni los presupuestos, publicar
-en Slack. `tests/test_mcp_remoto.py` lo vigila (lista blanca de herramientas, de
-importaciones y de SQL de este módulo).
+- **La persona se dice por su nombre.** Se resuelve DENTRO de la transacción, después de
+  comprobar el acceso (`mcp_ingles.resolver_persona`). Si el nombre lleva a varias, o a
+  ninguna, no se escribe nada ni queda auditoría: la herramienta devuelve las candidatas
+  para que el asistente pregunte (`_Directa`).
+- **Lo de los mensajes directos.** Si quien llama no está en `dm_historial_emails`
+  (`mcp_ingles.ve_dms`), nada de lo que devuelve una herramienta sale de un DM, y lo que
+  hace tampoco toca lo que sale de uno más allá de lo que haría sin saberlo.
+
+Todo lo que ve el asistente está en inglés: nombres, parámetros, descripciones, claves,
+valores (la base guarda `contactado`; aquí se dice `contacted`) y errores.
+
+Lo que NO hay y no debe haber: borrar, tocar el interruptor de emergencia ni los
+presupuestos, publicar en Slack o mandar un mensaje a nadie.
+`tests/test_mcp_escritura.py` lo vigila (lista blanca de herramientas, de importaciones
+y de SQL de este módulo).
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import re
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
-from . import canales, db, mcp_identidad, untrusted
+from . import canales, db, mcp_identidad, mcp_ingles
 from .config import load_settings
 
 logger = logging.getLogger(__name__)
 
 ACCION = "mcp_escritura"
 TOPE_POR_DEFECTO = 100
+NOTA_MAXIMA = 500
+NOTA_EVENTO_MAXIMA = 4000
 MOTIVO_MAXIMO = 500
+HORAS_MAXIMAS = 72
+MAX_CANDIDATOS = 8
 
-# Lo que el panel deja poner a mano (política panel_cambia_estado, 0006). 'incompleto' lo
-# decide el research, no una persona.
-ESTADOS_EDITABLES = ("nuevo", "investigado", "contactado", "cliente", "descartado")
-
-# Los umbrales numéricos que el panel ya deja tocar, menos los dos topes del propio MCP.
-# La función SQL `mcp_ajustar_umbral` es la que manda (con su máximo por clave); esta lista
-# da el error claro y la descripción de la herramienta, y un test comprueba que coinciden.
-UMBRALES = (
-    "banda_alta_min",
-    "banda_media_min",
-    "banda_baja_min",
-    "research_por_hora",
-    "sms_por_dia",
-    "sms_hora_inicio",
-    "sms_hora_fin",
-    "radar_auto_min",
-    "radar_horas_entre_escaneos",
-    "unipile_busquedas_por_dia",
-    "unipile_perfiles_por_dia",
-    "alertas_por_dia",
-    "alertas_dias_misma_persona",
-    "alertas_edad_maxima_horas",
-    "aviso_token_horas",
-    "seguimiento_horas_para_responder",
-    "seguimiento_dias_sin_respuesta",
-    "seguimiento_max_por_resumen",
-    "seguimiento_retencion_dias",
-    "seguimiento_recordar_horas",
-    "seguimiento_avisos_por_dia",
-    "menciones_por_dia",
-    "presentaciones_por_dia",
-    "dm_texto_retencion_dias",
-    "dm_sugerencias_por_dia",
-    "hilos_dias",
-    "hilos_por_vuelta",
-    "seguimiento_hilo_horas",
-    "seguimiento_mencion_horas",
-    "seguimiento_canal_max_avisos",
-    "seguimiento_caduca_dias",
-)
+# Lo que `set_person_status` deja poner. 'contacted' y 'discarded' tienen su propia
+# herramienta (cierran avisos y guardan el resultado); 'research_incomplete' lo decide el
+# research, no una persona.
+ESTADOS_A_MANO = {e: mcp_ingles.ESTADOS[e] for e in ("nuevo", "investigado", "cliente")}
+MOTIVOS_DE_DESCARTE = {"no_califica": "not_qualified", "descartar": "other"}
+BORRABLES = ("company", "website", "links", "notes")
 
 # Canales vigilados: la clave de config de la migración 0016. El formato y el máximo
 # viven en `canales`, que también los usa la lectura.
 CLAVE_CANALES = "slack_channel_ids"
 
-RESULTADOS_REINVESTIGAR = {
-    "encolado": "queued",
-    "ya_en_cola": "already queued",
-    "descartado": "not queued: the person is discarded",
-}
+_ID_SLACK = re.compile(r"^[UW][A-Z0-9]+$")
+# Un nombre de canal de Slack: letras, números, guiones y puntos. Lo que no tenga esa
+# forma no se enseña (viene de un Slack ajeno y aquí va sin delimitar).
+_NOMBRE_DE_CANAL = re.compile(r"^#?[\w.-]{1,80}$")
+
+PERSONA = Annotated[
+    str,
+    Field(
+        description="Person's name, the person_id returned by another tool, or their "
+        "Slack user id. Example: 'Ada Ruiz'."
+    ),
+]
 
 
 @dataclass
@@ -113,13 +105,6 @@ class Resultado:
     estado: dict = field(default_factory=dict)  # lo que quedó guardado (columna `result`)
     prospect_id: str | None = None
     clave: str | None = None
-
-
-def _f(texto: object, origen: str) -> str | None:
-    """Texto escrito por una persona, delimitado como en las herramientas de lectura."""
-    if texto is None or str(texto).strip() == "":
-        return None
-    return untrusted.fence(str(texto), origen)
 
 
 def _valor(cur, clave: str) -> object:
@@ -216,297 +201,1015 @@ def _escribir(herramienta: str, operacion: Callable[[Any, str], Resultado]) -> d
     return resultado.respuesta
 
 
+class _Directa(Exception):
+    """Una respuesta que se da SIN escribir nada: el nombre lleva a varias personas, o a
+    ninguna, o lo pedido ya estaba hecho. Sale de dentro de `_escribir`, que al dejarla
+    pasar deshace la transacción: no hay cambio, ni auditoría, ni gasto del tope."""
+
+    def __init__(self, respuesta: dict):
+        super().__init__("sin escritura")
+        self.respuesta = respuesta
+
+
+class _SinPersona(_Directa):
+    """El nombre no lleva a una sola persona."""
+
+    def __init__(self, resuelta: mcp_ingles.Persona):
+        super().__init__(mcp_ingles.sin_persona(resuelta, escritura=True))
+        self.resuelta = resuelta
+
+
+def _directa(herramienta: Callable[..., dict]) -> Callable[..., dict]:
+    """Convierte una `_Directa` en lo que devuelve la herramienta."""
+
+    @functools.wraps(herramienta)
+    def envuelta(*args, **kwargs) -> dict:
+        try:
+            return herramienta(*args, **kwargs)
+        except _Directa as directa:
+            return directa.respuesta
+
+    return envuelta
+
+
+def _f(texto: object, origen: str) -> str | None:
+    """Texto escrito por un tercero, delimitado como en las herramientas de lectura."""
+    return mcp_ingles.fence(texto, origen)
+
+
 def _persona(cur, referencia: str, bloquear: bool = False) -> dict:
-    """La persona por id o por slack_user_id, o un error claro."""
-    referencia = (referencia or "").strip()
-    cur.execute(
-        "select id, slack_user_id, full_name, state, company_name_override, "
-        "company_domain_override, research_links, research_notes from prospects "
-        "where id::text = %(r)s or slack_user_id = %(r)s limit 1"
-        + (" for update" if bloquear else ""),
-        {"r": referencia},
-    )
-    fila = cur.fetchone()
-    if fila is None:
-        raise ToolError("no person found with that id or Slack user id")
-    return fila
+    """La persona que nombra `referencia`, o la respuesta con las candidatas."""
+    resuelta = mcp_ingles.resolver_persona(cur, referencia, bloquear=bloquear)
+    if resuelta.estado != "encontrada" or resuelta.fila is None:
+        raise _SinPersona(resuelta)
+    return resuelta.fila
 
 
 def _quien(p: dict, estado: str | None = None) -> dict:
-    return {
-        "id": str(p["id"]),
-        "slack_user_id": p["slack_user_id"],
-        "nombre": _f(p["full_name"], "nombre-en-slack"),
-        "estado": estado or p["state"],
-    }
+    return mcp_ingles.persona_breve({**p, "state": estado or p["state"]})
 
 
-def persona_cambiar_estado(id_o_slack_user_id: str, estado: str, motivo: str | None = None) -> dict:
-    """CAMBIA el estado de una persona (lo mismo que el selector del panel). Estados:
-    nuevo, investigado, contactado, cliente, descartado. ('incompleto' lo pone el research,
-    no se puede fijar a mano.) Acepta el id de `personas_buscar` o el slack_user_id.
-    `motivo` es opcional y queda en el registro de auditoría ("no encaja", etc.). Úsala solo
-    cuando la persona del equipo lo pida de forma explícita. Devuelve el estado anterior y
-    el estado en que quedó."""
-    estado = (estado or "").strip().lower()
-    if estado not in ESTADOS_EDITABLES:
-        extra = " ('incompleto' is set by the research itself)" if estado == "incompleto" else ""
-        raise ToolError(f"invalid state{extra}; use one of: {', '.join(ESTADOS_EDITABLES)}")
-    motivo = (motivo or "").strip()[:MOTIVO_MAXIMO] or None
+def _llamar(cur, sql: str, parametros: tuple) -> dict:
+    cur.execute(sql, parametros)
+    return cur.fetchone()["r"]
+
+
+def _texto(valor: object, maximo: int, nombre: str) -> str:
+    """Un texto libre recortado de espacios, o un error si no cabe."""
+    limpio = valor.strip() if isinstance(valor, str) else ""
+    if len(limpio) > maximo:
+        raise ToolError(f"{nombre} is too long: {len(limpio)} characters, maximum {maximo}")
+    return limpio
+
+
+def _de_lista(tabla: dict[str, str], valor: object, nombre: str) -> str:
+    """El valor español de un enumerado dicho en inglés, o un error con los que valen."""
+    try:
+        return mcp_ingles.es(tabla, valor if isinstance(valor, str) else "")
+    except ValueError:
+        raise ToolError(
+            f"invalid {nombre} {valor!r}; use one of: {', '.join(tabla.values())}"
+        ) from None
+
+
+def _plural(n: int, uno: str, varios: str) -> str:
+    return f"{n} {uno if n == 1 else varios}"
+
+
+def _legible(valor: str | None) -> str:
+    return (valor or "").replace("_", " ")
+
+
+def _hubspot(encendido: object) -> str:
+    if encendido:
+        return " The agent will copy this to HubSpot."
+    return " HubSpot sync is switched off right now, so it stays in the agent until it is on."
+
+
+def _comodines(texto: str) -> str:
+    return texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# ---------------------------------------------------------------------------------
+# Contactar, contestar, descartar, posponer, anotar
+# ---------------------------------------------------------------------------------
+
+
+@_directa
+def mark_contacted(
+    person: PERSONA,
+    outcome: Annotated[
+        Literal["none", "call_booked", "waiting_on_reply", "not_a_fit"],
+        Field(
+            description="How the contact went, if the person said; 'none' leaves it "
+            "unanswered. Default 'none'."
+        ),
+    ] = "none",
+    note: Annotated[
+        str,
+        Field(
+            description="Optional short note about the contact, up to 500 characters; "
+            "it is copied to HubSpot. Default empty."
+        ),
+    ] = "",
+) -> dict:
+    """CHANGES a person to contacted, the same as the Contacted button in Slack: use it when the person says they reached out to someone ('mark Ada as contacted, we booked a call'), or to record or update how that contact went. It closes the person's open red alerts, stops their reminders and stores the outcome and note, which the agent then copies to HubSpot. outcome='not_a_fit' discards the person instead, like the Not a fit button. Only call it when the person explicitly asks. Returns the previous and new status, the outcome on record and how many red alerts were closed."""
+    pedido = (outcome or "none").strip().lower() if isinstance(outcome, str) else ""
+    resultado = (
+        None
+        if pedido == "none"
+        else _de_lista({"": "none", **mcp_ingles.RESULTADOS}, pedido, "outcome")
+    )
+    nota = _texto(note, NOTA_MAXIMA, "note")
 
     def operacion(cur, email: str) -> Resultado:
-        p = _persona(cur, id_o_slack_user_id)
-        cur.execute("select public.mcp_cambiar_estado(%s, %s, %s) as r", (email, p["id"], estado))
-        r = cur.fetchone()["r"]
-        cambio = {"estado": {"antes": r["estado_anterior"], "despues": r["estado"]}}
-        if motivo:
-            cambio["motivo"] = motivo
+        p = _persona(cur, person)
+        ve = mcp_ingles.ve_dms(cur, email)
+        r = _llamar(
+            cur,
+            "select public.mcp_marcar_contactado(%s, %s, %s, %s, %s) as r",
+            (email, p["id"], resultado, nota or None, ve),
+        )
+        cerrados = r["avisos_cerrados"] if ve else r["avisos_cerrados_visibles"]
+        en_registro = mcp_ingles.en(mcp_ingles.RESULTADOS, r["resultado"])
+        if r["descartada"]:
+            frases = [
+                (
+                    "This person is discarded, so nothing was marked. set_person_status can "
+                    "bring them back first."
+                )
+            ]
+        elif resultado == "no_encaja":
+            frases = [
+                "Discarded as not a fit: no more cards or alerts for this person."
+                if r["estado"] != r["estado_anterior"]
+                else "This person was already discarded."
+            ]
+        elif r["estado"] != r["estado_anterior"]:
+            frases = ["Marked as contacted."]
+        else:
+            estado = mcp_ingles.en(mcp_ingles.ESTADOS, r["estado"])
+            frases = [f"This person was already marked as {_legible(estado)}."]
+        if resultado is not None and not r["descartada"]:
+            if r["resultado_cambiado"]:
+                frases.append(f"Outcome: {_legible(en_registro)}.")
+            elif r["resultado"] == resultado:
+                frases.append(f"The outcome was already {_legible(en_registro)}.")
+            elif r["resultado"] is not None:
+                frases.append(
+                    f"An outcome was already on record ({_legible(en_registro)}); it was "
+                    "not replaced."
+                )
+        if cerrados:
+            frases.append(
+                "1 red alert closed and its reminders stopped."
+                if cerrados == 1
+                else f"{cerrados} red alerts closed and their reminders stopped."
+            )
+        if r["nota_guardada"]:
+            frases.append("Note saved.")
+        resumen = " ".join(frases)
+        if r["resultado_cambiado"] or r["nota_guardada"]:
+            if r["de_dms"]:
+                resumen += (
+                    " This contact comes from a direct message, so it is not copied to HubSpot."
+                )
+            else:
+                resumen += _hubspot(r["hubspot_encendido"])
+        cambio: dict[str, Any] = {
+            "estado": {"antes": r["estado_anterior"], "despues": r["estado"]},
+            "avisos_cerrados": r["avisos_cerrados_visibles"],
+        }
+        if r["resultado_cambiado"] and not r["de_dms"]:
+            cambio["resultado"] = r["resultado"]
+        if r["nota_guardada"]:
+            cambio["nota"] = True
         return Resultado(
-            respuesta={
-                "ok": True,
-                "persona": _quien(p, r["estado"]),
-                "estado_anterior": r["estado_anterior"],
-                "estado": r["estado"],
-            },
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": bool(r["cambio"]),
+                    "person": _quien(p, r["estado"]),
+                    "previous_status": mcp_ingles.en(mcp_ingles.ESTADOS, r["estado_anterior"]),
+                    "status": mcp_ingles.en(mcp_ingles.ESTADOS, r["estado"]),
+                    "outcome": en_registro,
+                    "outcome_changed": bool(r["resultado_cambiado"]),
+                    "note_saved": bool(r["nota_guardada"]),
+                    "red_alerts_closed": cerrados,
+                    "crm_sync": mcp_ingles.en(mcp_ingles.HUBSPOT_RESULTADO, r["hubspot_estado"])
+                    or "not_applicable",
+                },
+                [
+                    "add_note to attach or replace the note later.",
+                    "mark_contacted again with an outcome when the person knows how it went.",
+                ],
+            ),
             cambio=cambio,
             estado={"estado": r["estado"]},
             prospect_id=str(p["id"]),
         )
 
-    return _escribir("persona_cambiar_estado", operacion)
+    return _escribir("mark_contacted", operacion)
 
 
-def persona_ayudar_research(
-    id_o_slack_user_id: str,
-    empresa: str | None = None,
-    web: str | None = None,
-    enlaces: list[str] | None = None,
-    notas: str | None = None,
-) -> dict:
-    """CAMBIA lo que el equipo sabe de una persona y el agente no, y vuelve a investigarla
-    (lo mismo que "Help the research" del panel). Solo cambia lo que pases; lo que omitas se
-    queda como está. `empresa`: nombre real de la empresa. `web`: su dominio (acme.com; vale
-    una URL, se normaliza). `enlaces`: URLs que se AÑADEN a las que ya hay (máximo 10 en
-    total, sin duplicados); una lista vacía [] las borra todas. `notas`: texto libre (máx.
-    2000) que REEMPLAZA a las notas anteriores. Un texto vacío ("") borra empresa, web o
-    notas. Si la persona no está descartada, encola un research nuevo, que gasta dinero (con
-    los topes de siempre). Úsala solo cuando la persona del equipo lo pida de forma
-    explícita. Devuelve lo que quedó guardado y si se encoló el research."""
-    if empresa is None and web is None and enlaces is None and notas is None:
-        raise ToolError("nothing to change: pass at least one of empresa, web, enlaces, notas")
+@_directa
+def mark_replied(person: PERSONA) -> dict:
+    """CHANGES the follow-ups for a person to answered, the same as Already replied in the Daily Brief: use it when the person says they already replied to someone and wants the reminders to stop. It closes that person's open red alerts and clears what was waiting on a reply until they write again; it does not change the person's status and does not send anything. Only call it when the person explicitly asks. Returns what was closed."""
 
     def operacion(cur, email: str) -> Resultado:
-        p = _persona(cur, id_o_slack_user_id, bloquear=True)
-        antes = {
-            "empresa": p["company_name_override"],
-            "dominio": p["company_domain_override"],
-            "enlaces": list(p["research_links"] or []),
-            "notas": p["research_notes"],
-        }
-        # Lo no indicado se conserva: la función SQL (como la del panel) guarda el estado
-        # completo del formulario, y NULL o vacío significa "borra".
-        enlaces_nuevos = (
-            antes["enlaces"]
-            if enlaces is None
-            else (antes["enlaces"] + list(enlaces) if len(enlaces) else [])
+        p = _persona(cur, person)
+        ve = mcp_ingles.ve_dms(cur, email)
+        r = _llamar(
+            cur, "select public.mcp_marcar_respondido(%s, %s, %s) as r", (email, p["id"], ve)
         )
-        cur.execute(
-            "select public.mcp_ayudar_research(%s, %s, %s, %s, %s, %s) as r",
-            (
-                email,
-                p["id"],
-                antes["empresa"] if empresa is None else empresa,
-                antes["dominio"] if web is None else web,
-                enlaces_nuevos,
-                antes["notas"] if notas is None else notas,
-            ),
-        )
-        r = cur.fetchone()["r"]
-        despues = {
-            "empresa": r["empresa"],
-            "dominio": r["dominio"],
-            "enlaces": r["enlaces"],
-            "notas": r["notas"],
-        }
-        cambio: dict[str, Any] = {
-            campo: {"antes": antes[campo], "despues": despues[campo]}
-            for campo in antes
-            if antes[campo] != despues[campo]
-        }
-        cambio["encolado"] = r["encolado"]
-        if r["encolado"]:
-            research = "queued"
-        elif r["estado"] == "descartado":
-            research = "not queued: the person is discarded"
+        if r["cambio"]:
+            resumen = "Marked as already replied: quiet until they write again."
+            if r["avisos_cerrados"]:
+                resumen += f" {_plural(r['avisos_cerrados'], 'red alert', 'red alerts')} closed."
         else:
-            research = "already queued"
+            resumen = "Nothing was waiting on a reply for this person."
         return Resultado(
-            respuesta={
-                "ok": True,
-                "persona": _quien(p),
-                "guardado": {
-                    "empresa": _f(despues["empresa"], "correccion-del-equipo"),
-                    "dominio": _f(despues["dominio"], "correccion-del-equipo"),
-                    "enlaces": [_f(e, "enlace-del-equipo") for e in despues["enlaces"]],
-                    "notas": _f(despues["notas"], "notas-del-equipo"),
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": bool(r["cambio"]),
+                    "person": _quien(p),
+                    "red_alerts_closed": r["avisos_cerrados"],
+                    "channel_follow_ups_cleared": r["canal_resueltos"],
+                    "direct_messages": mcp_ingles.bloque_dms(
+                        ve, follow_up_cleared=bool(r["dm_resuelto"])
+                    ),
                 },
-                "research": research,
-            },
-            cambio=cambio,
-            estado=despues,
+                [
+                    "mark_contacted if the person also reached out and wants it recorded.",
+                    "get_attention_list to see what is still open.",
+                ],
+            ),
+            cambio={"respondido": bool(r["cambio"])},
+            estado={"respondido": bool(r["cambio"])},
             prospect_id=str(p["id"]),
         )
 
-    return _escribir("persona_ayudar_research", operacion)
+    return _escribir("mark_replied", operacion)
 
 
-def persona_reinvestigar(id_o_slack_user_id: str) -> dict:
-    """ENCOLA un research nuevo para una persona (lo mismo que "Research again" del panel).
-    Gasta dinero (dentro de los topes de siempre). Una persona descartada no se reencola, y
-    si ya tiene una tarea pendiente o en curso no se duplica. Acepta el id de
-    `personas_buscar` o el slack_user_id. Úsala solo cuando la persona del equipo lo pida de
-    forma explícita. Devuelve si se encoló, ya estaba en cola o no se encoló."""
+@_directa
+def discard_person(
+    person: PERSONA,
+    reason: Annotated[
+        Literal["not_qualified", "other"],
+        Field(
+            description="Why: 'not_qualified' when the person is not a fit for Handoff, "
+            "'other' for anything else. Default 'other'."
+        ),
+    ] = "other",
+    note: Annotated[
+        str,
+        Field(
+            description="Optional reason in the person's words, up to 500 characters; "
+            "kept in the audit log only. Default empty."
+        ),
+    ] = "",
+) -> dict:
+    """CHANGES a person to discarded, the same as the Discard and Not qualified buttons: use it when the person says someone is not a fit or should stop showing up. The person stays in the database but no longer produces cards, alerts or research, and their open red alerts are closed. Nothing is deleted, and set_person_status can bring them back. Only call it when the person explicitly asks. Returns the previous and new status."""
+    motivo = _de_lista(MOTIVOS_DE_DESCARTE, reason or "other", "reason")
+    nota = _texto(note, MOTIVO_MAXIMO, "note")
 
     def operacion(cur, email: str) -> Resultado:
-        p = _persona(cur, id_o_slack_user_id)
-        cur.execute("select public.mcp_reinvestigar(%s, %s) as r", (email, p["id"]))
-        r = cur.fetchone()["r"]
+        p = _persona(cur, person)
+        ve = mcp_ingles.ve_dms(cur, email)
+        r = _llamar(cur, "select public.mcp_descartar(%s, %s, %s) as r", (email, p["id"], motivo))
+        cerrados = r["avisos_cerrados"] if ve else r["avisos_cerrados_visibles"]
+        if not r["cambio"]:
+            resumen = "This person was already discarded; nothing changed."
+        elif r["descarte_motivo"] == "no_califica":
+            resumen = "Discarded as not qualified: no more cards or alerts for this person."
+        else:
+            resumen = "Discarded: no more cards or alerts for this person."
+        if cerrados:
+            resumen += f" {_plural(cerrados, 'red alert', 'red alerts')} closed."
+        cambio: dict[str, Any] = {
+            "estado": {"antes": r["estado_anterior"], "despues": r["estado"]},
+            "descarte_motivo": r["descarte_motivo"],
+        }
+        if nota:
+            cambio["motivo"] = nota
         return Resultado(
-            respuesta={
-                "ok": True,
-                "persona": _quien(p, r["estado"]),
-                "resultado": r["resultado"],
-                "research": RESULTADOS_REINVESTIGAR.get(r["resultado"], r["resultado"]),
-            },
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": bool(r["cambio"]),
+                    "person": _quien(p, r["estado"]),
+                    "previous_status": mcp_ingles.en(mcp_ingles.ESTADOS, r["estado_anterior"]),
+                    "status": mcp_ingles.en(mcp_ingles.ESTADOS, r["estado"]),
+                    "discard_reason": mcp_ingles.en(
+                        mcp_ingles.MOTIVOS_DESCARTE, r["descarte_motivo"]
+                    ),
+                    "red_alerts_closed": cerrados,
+                },
+                ["set_person_status with status='researched' undoes this."],
+            ),
+            cambio=cambio,
+            estado={"estado": r["estado"]},
+            prospect_id=str(p["id"]),
+        )
+
+    return _escribir("discard_person", operacion)
+
+
+def _duracion(minutos: int) -> str:
+    if minutos % 60 == 0:
+        return _plural(minutos // 60, "hour", "hours")
+    return _plural(minutos, "minute", "minutes")
+
+
+@_directa
+def snooze_alert(
+    person: PERSONA,
+    hours: Annotated[
+        int,
+        Field(
+            description="How long to pause the reminders, 1 to 72 hours; 0 uses the "
+            "team's default. Default 0."
+        ),
+    ] = 0,
+) -> dict:
+    """CHANGES when the agent reminds about a person's open red alert, the same as Remind me later: use it when the person says to snooze an alert or to be reminded later. The alert stays open and still shows in get_attention_list; only its reminders pause until the time returned. Only call it when the person explicitly asks. Returns how many alerts were snoozed and until when."""
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 0 <= hours <= HORAS_MAXIMAS:
+        raise ToolError(
+            f"invalid hours {hours!r}: use 1 to {HORAS_MAXIMAS}, or 0 for the team's default"
+        )
+    minutos = hours * 60 if hours else None
+
+    def operacion(cur, email: str) -> Resultado:
+        p = _persona(cur, person)
+        ve = mcp_ingles.ve_dms(cur, email)
+        r = _llamar(
+            cur,
+            "select public.mcp_posponer_avisos(%s, %s, %s, %s) as r",
+            (email, p["id"], minutos, ve),
+        )
+        pospuestos = r["avisos"]
+        hasta = mcp_ingles.iso(datetime.fromisoformat(r["hasta"])) if pospuestos else None
+        durante = _duracion(r["minutos"]) if pospuestos else None
+        if pospuestos:
+            resumen = (
+                f"{_plural(pospuestos, 'red alert', 'red alerts')} snoozed for {durante}. "
+                f"{'It stays' if pospuestos == 1 else 'They stay'} open."
+            )
+        else:
+            resumen = "This person has no open red alert to snooze."
+        return Resultado(
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": pospuestos > 0,
+                    "person": _quien(p),
+                    "alerts_snoozed": pospuestos,
+                    "snoozed_until_at": hasta,
+                    "snoozed_for": durante,
+                },
+                [
+                    "mark_contacted or mark_replied closes the alert for good.",
+                    "get_attention_list still shows it while it is open.",
+                ],
+            ),
+            cambio={"pospuestos": pospuestos, "hasta": hasta},
+            estado={"pospuestos": pospuestos},
+            prospect_id=str(p["id"]),
+        )
+
+    return _escribir("snooze_alert", operacion)
+
+
+@_directa
+def add_note(
+    person: PERSONA,
+    note: Annotated[str, Field(description="The note, up to 500 characters.")],
+) -> dict:
+    """CHANGES the note on the latest contact with a person, the same as Add a note in Slack: use it when the person wants to write down something about a contact ('add a note to Ada: wants two support reps in January'). The note replaces the previous note of that contact and the agent copies it to HubSpot. It needs a contact on record: if there is none, use mark_contacted with a note instead. Only call it when the person explicitly asks. Returns whether a previous note was replaced."""
+    nota = _texto(note, NOTA_MAXIMA, "note")
+    if not nota:
+        raise ToolError("the note is empty: pass the text to save, up to 500 characters")
+
+    def operacion(cur, email: str) -> Resultado:
+        p = _persona(cur, person)
+        ve = mcp_ingles.ve_dms(cur, email)
+        try:
+            r = _llamar(
+                cur,
+                "select public.mcp_nota_contacto(%s, %s, %s, %s) as r",
+                (email, p["id"], nota, ve),
+            )
+        except psycopg.errors.RaiseException as exc:
+            if exc.diag.message_primary == "no contact on record":
+                raise ToolError(
+                    "No contact is on record for this person yet. Use mark_contacted, "
+                    "which also accepts a note."
+                ) from None
+            raise
+        if r["cambio"]:
+            resumen = "Note saved on the latest contact." + _hubspot(r["hubspot_encendido"])
+        else:
+            resumen = "That note was already saved on the latest contact; nothing changed."
+        return Resultado(
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": bool(r["cambio"]),
+                    "person": _quien(p),
+                    "replaced_previous_note": bool(r["reemplazo"]),
+                    "crm_sync": mcp_ingles.en(mcp_ingles.HUBSPOT_RESULTADO, r["hubspot_estado"])
+                    or "not_applicable",
+                },
+                ["get_person shows the contact and its note."],
+            ),
+            cambio={"nota": bool(r["cambio"]), "reemplazo": bool(r["reemplazo"])},
+            estado={"nota": bool(r["cambio"])},
+            prospect_id=str(p["id"]),
+        )
+
+    return _escribir("add_note", operacion)
+
+
+# ---------------------------------------------------------------------------------
+# El research y el estado
+# ---------------------------------------------------------------------------------
+
+
+def _urls(texto: object) -> list[str]:
+    """Las URLs de un texto, separadas por espacios, comas o saltos de línea."""
+    return [t for t in re.split(r"[\s,]+", texto if isinstance(texto, str) else "") if t]
+
+
+@_directa
+def update_research_info(
+    person: PERSONA,
+    company: Annotated[
+        str, Field(description="The real company name. Default empty: keep what is stored.")
+    ] = "",
+    website: Annotated[
+        str,
+        Field(
+            description="The company's website or domain, for example acme.com. Default "
+            "empty: keep what is stored."
+        ),
+    ] = "",
+    links: Annotated[
+        str,
+        Field(
+            description="One or more URLs separated by spaces or commas; they are added "
+            "to the existing ones, maximum 10 in total. Default empty: keep them."
+        ),
+    ] = "",
+    notes: Annotated[
+        str,
+        Field(
+            description="Free text for the research, up to 2000 characters; replaces the "
+            "previous notes. Default empty: keep them."
+        ),
+    ] = "",
+    clear: Annotated[
+        Literal["none", "company", "website", "links", "notes"],
+        Field(description="Erase one of the stored fields. Default 'none'."),
+    ] = "none",
+) -> dict:
+    """CHANGES what the team knows about a person that the agent got wrong or could not find (real company, website, useful links, notes) and QUEUES a new research with that information, the same as Help the research in the panel. Research costs money, within the usual hourly and monthly caps; a discarded person is not researched. Only what you pass changes. Only call it when the person explicitly asks. Returns what is now stored and whether research was queued."""
+    borrar = (clear or "none").strip().lower() if isinstance(clear, str) else ""
+    if borrar not in ("none", *BORRABLES):
+        raise ToolError(f"invalid clear {clear!r}; use one of: none, {', '.join(BORRABLES)}")
+    dados: dict[str, Any] = {
+        "company": company.strip() if isinstance(company, str) else "",
+        "website": website.strip() if isinstance(website, str) else "",
+        "links": _urls(links),
+        "notes": notes.strip() if isinstance(notes, str) else "",
+    }
+    if borrar != "none" and dados[borrar]:
+        raise ToolError(f"clear='{borrar}' cannot be combined with a new value for {borrar}")
+    if borrar == "none" and not any(dados.values()):
+        raise ToolError("Nothing to change: pass company, website, links, notes or clear.")
+
+    def operacion(cur, email: str) -> Resultado:
+        p = _persona(cur, person, bloquear=True)
+        antes: dict[str, Any] = {
+            "company": p["company_name_override"],
+            "website": p["company_domain_override"],
+            "links": list(p["research_links"] or []),
+            "notes": p["research_notes"],
+        }
+        # Lo no indicado se conserva: la función SQL (como la del panel) guarda el estado
+        # completo del formulario, y NULL o vacío significa "borra".
+        nuevo = {campo: dados[campo] or antes[campo] for campo in antes}
+        nuevo["links"] = antes["links"] + dados["links"]
+        if borrar != "none":
+            nuevo[borrar] = [] if borrar == "links" else ""
+        r = _llamar(
+            cur,
+            "select public.mcp_ayudar_research(%s, %s, %s, %s, %s, %s) as r",
+            (email, p["id"], nuevo["company"], nuevo["website"], nuevo["links"], nuevo["notes"]),
+        )
+        despues = {
+            "company": r["empresa"],
+            "website": r["dominio"],
+            "links": r["enlaces"],
+            "notes": r["notas"],
+        }
+        claves = {"company": "empresa", "website": "dominio", "links": "enlaces", "notes": "notas"}
+        cambio: dict[str, Any] = {
+            claves[campo]: {"antes": antes[campo], "despues": despues[campo]}
+            for campo in antes
+            if antes[campo] != despues[campo]
+        }
+        guardado = bool(cambio)
+        cambio["encolado"] = r["encolado"]
+        if r["encolado"]:
+            research, cola = "queued", "new research queued."
+        elif r["estado"] == "descartado":
+            research = "not_queued_discarded"
+            cola = "no research was queued because the person is discarded."
+        else:
+            research, cola = "already_queued", "a research was already in the queue."
+        resumen = ("Research info updated; " if guardado else "Nothing new to store; ") + cola
+        return Resultado(
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": guardado or bool(r["encolado"]),
+                    "person": _quien({**p, "company_name_override": despues["company"]}),
+                    "stored": {
+                        "company": _f(despues["company"], "team-correction"),
+                        "domain": _f(despues["website"], "team-correction"),
+                        "links": [_f(e, "team-link") for e in despues["links"]],
+                        "notes": _f(despues["notes"], "team-notes"),
+                    },
+                    "research": research,
+                },
+                ["get_person in a few minutes to read the new dossier."],
+            ),
+            cambio=cambio,
+            estado={claves[campo]: valor for campo, valor in despues.items()},
+            prospect_id=str(p["id"]),
+        )
+
+    return _escribir("update_research_info", operacion)
+
+
+@_directa
+def research_person_again(person: PERSONA) -> dict:
+    """QUEUES a new research for a person, the same as Research again in the panel: use it when the person asks to refresh or redo someone's research. It costs money, within the usual hourly and monthly caps; a discarded person is not researched and a person already in the queue is not queued twice. Only call it when the person explicitly asks. Returns whether it was queued."""
+
+    def operacion(cur, email: str) -> Resultado:
+        p = _persona(cur, person)
+        r = _llamar(cur, "select public.mcp_reinvestigar(%s, %s) as r", (email, p["id"]))
+        resumen = {
+            "encolado": "New research queued; the dossier updates in a few minutes.",
+            "ya_en_cola": "A research for this person was already in the queue; nothing was added.",
+            "descartado": "Not queued: this person is discarded. set_person_status can "
+            "bring them back first.",
+        }.get(r["resultado"], "Nothing was queued.")
+        return Resultado(
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": r["resultado"] == "encolado",
+                    "person": _quien(p, r["estado"]),
+                    "research": mcp_ingles.en(mcp_ingles.REINVESTIGAR, r["resultado"]),
+                },
+                ["get_person later to read the new dossier."],
+            ),
             cambio={"resultado": r["resultado"]},
             estado={"resultado": r["resultado"]},
             prospect_id=str(p["id"]),
         )
 
-    return _escribir("persona_reinvestigar", operacion)
+    return _escribir("research_person_again", operacion)
 
 
-def ajustar_umbral(clave: str, valor: int) -> dict:
-    """CAMBIA un umbral numérico del agente (lo mismo que Settings del panel). Claves
-    permitidas: banda_alta_min, banda_media_min, banda_baja_min (0 a 4; la puntuación de
-    encaje llega a 3, así que 4 silencia esa banda), research_por_hora, sms_por_dia,
-    sms_hora_inicio, sms_hora_fin, radar_auto_min, radar_horas_entre_escaneos,
-    unipile_busquedas_por_dia, unipile_perfiles_por_dia, alertas_por_dia,
-    alertas_dias_misma_persona, alertas_edad_maxima_horas, aviso_token_horas. `valor` es un
-    entero no negativo (cada clave tiene su máximo). NO se pueden tocar desde aquí el
-    interruptor de emergencia ni los topes de dinero. Úsala solo cuando la persona del
-    equipo lo pida de forma explícita. Devuelve el valor anterior y el nuevo."""
-    clave = (clave or "").strip()
-    if clave not in UMBRALES:
+@_directa
+def set_person_status(
+    person: PERSONA,
+    status: Annotated[
+        Literal["new", "researched", "client"],
+        Field(description="The new status: 'client', or 'researched' or 'new' to undo a mark."),
+    ],
+    reason: Annotated[
+        str, Field(description="Optional reason, kept in the audit log. Default empty.")
+    ] = "",
+) -> dict:
+    """CHANGES a person's status to client, or back to researched or new: use it when the person says someone became a client, or to undo a contacted or discarded mark made by mistake. For 'contacted' use mark_contacted and for 'discarded' use discard_person, which also close alerts and record the outcome. Only call it when the person explicitly asks. Returns the previous and new status."""
+    pedido = status.strip().lower() if isinstance(status, str) else ""
+    if pedido == "contacted":
         raise ToolError(
-            f"setting cannot be changed from here; adjustable settings: {', '.join(UMBRALES)}"
+            "invalid status 'contacted' here: use mark_contacted, which also closes the "
+            "person's red alerts and records the outcome"
         )
+    if pedido == "discarded":
+        raise ToolError(
+            "invalid status 'discarded' here: use discard_person, which also closes the "
+            "person's red alerts"
+        )
+    estado = _de_lista(ESTADOS_A_MANO, pedido, "status")
+    motivo = _texto(reason, MOTIVO_MAXIMO, "reason")
 
     def operacion(cur, email: str) -> Resultado:
-        cur.execute("select public.mcp_ajustar_umbral(%s, %s, %s) as r", (email, clave, valor))
-        r = cur.fetchone()["r"]
+        p = _persona(cur, person)
+        r = _llamar(
+            cur, "select public.mcp_cambiar_estado(%s, %s, %s) as r", (email, p["id"], estado)
+        )
+        antes = mcp_ingles.en(mcp_ingles.ESTADOS, r["estado_anterior"])
+        despues = mcp_ingles.en(mcp_ingles.ESTADOS, r["estado"])
+        cambio: dict[str, Any] = {"estado": {"antes": r["estado_anterior"], "despues": r["estado"]}}
+        if motivo:
+            cambio["motivo"] = motivo
         return Resultado(
-            respuesta={"ok": True, "clave": clave, "anterior": r["anterior"], "valor": r["valor"]},
-            cambio={"antes": r["anterior"], "despues": r["valor"]},
-            estado={"clave": clave, "valor": r["valor"]},
-            clave=clave,
+            respuesta=mcp_ingles.respuesta(
+                f"Status changed from {_legible(antes)} to {_legible(despues)}."
+                if antes != despues
+                else f"The status was already {_legible(despues)}; nothing changed.",
+                {
+                    "ok": True,
+                    "changed": antes != despues,
+                    "person": _quien(p, r["estado"]),
+                    "previous_status": antes,
+                    "status": despues,
+                },
+                [
+                    "mark_contacted or discard_person for those two statuses.",
+                    "get_person to see the full record.",
+                ],
+            ),
+            cambio=cambio,
+            estado={"estado": r["estado"]},
+            prospect_id=str(p["id"]),
         )
 
-    return _escribir("ajustar_umbral", operacion)
+    return _escribir("set_person_status", operacion)
 
 
-def _canal_normalizado(channel_id: str) -> str:
-    """El código en mayúsculas, o un error que explica dónde encontrarlo."""
-    canal = (channel_id or "").strip().upper()
-    if not canales.CODIGO.match(canal):
-        raise ToolError(
-            f"invalid channel id {(channel_id or '').strip()!r}: use the code Slack shows "
-            "at the bottom of the channel details (C… or G…), not the name"
-        )
-    return canal
+# ---------------------------------------------------------------------------------
+# Los canales vigilados
+# ---------------------------------------------------------------------------------
+
+
+def _nombre_de_canal(codigo: str, nombres: dict[str, str]) -> str | None:
+    etiqueta = canales.etiqueta(codigo, nombres[codigo]) if codigo in nombres else None
+    return etiqueta if etiqueta and _NOMBRE_DE_CANAL.match(etiqueta) else None
 
 
 def _canales_vistos(cur, lista: list[str]) -> list[dict]:
     """Una lista de canales con el nombre de cada uno, si se conoce."""
     nombres = canales.nombres(cur, lista)
-    return [
-        {"canal": c, "nombre": canales.etiqueta(c, nombres[c]) if c in nombres else None}
-        for c in lista
-    ]
+    return [{"channel_id": c, "name": _nombre_de_canal(c, nombres)} for c in lista]
 
 
-def _respuesta_canales(cur, hecho: str, canal: str, r: dict, respaldo: tuple[str, ...]) -> dict:
-    respuesta = {
-        "ok": True,
-        hecho: canal,
-        "canales": _canales_vistos(cur, r["canales"]),
-        "total": len(r["canales"]),
-        "maximo": canales.MAXIMO,
-        "nota": "the worker picks the new list up on its next poll (a couple of minutes)",
-    }
-    if not r["canales"] and respaldo:
-        # Una lista vacía en la base significa "sin valor del panel" y el worker vuelve a
-        # SLACK_CHANNEL_IDS (ver secretos.slack_channel_ids): hay que decirlo.
-        respuesta["nota"] = (
-            "the watched list is now empty, so the SLACK_CHANNEL_IDS list from the "
-            "worker's environment takes over again"
+def _resolver_canal(cur, referencia: str) -> str:
+    """El código de un canal dicho por su código o por su nombre (con `#` o sin él)."""
+    bruto = (referencia or "").strip()
+    codigo = bruto.upper()
+    if canales.CODIGO.match(codigo):
+        return codigo
+    buscado = bruto.lstrip("#").strip().lower()
+    cur.execute(
+        "select channel_id, nombre from canales where nombre is not null and nombre <> '' "
+        "order by nombre, channel_id"
+    )
+    conocidos = [(f["channel_id"], f["nombre"]) for f in cur.fetchall()]
+    iguales = [c for c, n in conocidos if buscado and n.strip().lstrip("#").lower() == buscado]
+    if len(iguales) == 1:
+        return iguales[0]
+    if len(iguales) > 1:
+        raise _Directa(
+            mcp_ingles.respuesta(
+                f"{len(iguales)} channels share that name. Ask which one is meant, then "
+                "call again with its channel_id.",
+                {
+                    "ok": False,
+                    "changed": False,
+                    "found": False,
+                    "candidates": _canales_vistos(cur, iguales[:MAX_CANDIDATOS]),
+                },
+                ["Call set_channel_watch again with channel set to one channel_id."],
+            )
         )
-    return respuesta
+    nombres = dict(conocidos)
+    pista = ", ".join(
+        f"{etiqueta} ({c})"
+        for c in list(nombres)[:40]
+        if (etiqueta := _nombre_de_canal(c, nombres))
+    )
+    raise ToolError(
+        "unknown channel: use the channel name or the id Slack shows at the bottom of the "
+        f"channel details (C… or G…). Known channels: {pista or 'none yet'}"
+    )
 
 
-def canal_agregar(channel_id: str) -> dict:
-    """AÑADE un canal de Slack a los que el agente vigila (lo mismo que Settings →
-    Watched channels del panel). `channel_id` es el código que Slack muestra al final de
-    los detalles del canal (empieza por C o por G; se pasa a mayúsculas), no el nombre.
-    El canal donde el agente publica sus tarjetas NO se puede vigilar; un canal repetido
-    se rechaza; el máximo son 20. La cuenta del token de lectura tiene que ser miembro
-    del canal o el agente no podrá leerlo. Úsala solo cuando la persona del equipo lo
-    pida de forma explícita. Devuelve la lista de canales resultante."""
-    canal = _canal_normalizado(channel_id)
+@_directa
+def set_channel_watch(
+    channel: Annotated[
+        str,
+        Field(
+            description="Channel name, with or without #, or its Slack channel id. "
+            "Example: 'founders-general' or 'C08MRLP46G6'."
+        ),
+    ],
+    watching: Annotated[
+        bool, Field(description="true to start watching the channel, false to stop.")
+    ],
+) -> dict:
+    """CHANGES the list of Founders Club channels the agent reads, the same as Watched channels in the panel Settings: use it when the person asks to start or stop watching a channel. The agent only reads; it never joins or posts in a channel, so the reader account must already be a member. The channel where the agent posts its own cards can never be watched, the manual list holds 20 channels at most, and messages already read stay. Only call it when the person explicitly asks. Returns the resulting list."""
+    if not isinstance(watching, bool):
+        raise ToolError("invalid watching: use true to start watching or false to stop")
+    if not isinstance(channel, str) or not channel.strip():
+        raise ToolError("the channel is empty: pass a channel name or its Slack channel id")
     ajustes = load_settings()
     tarjetas = (ajustes.handoff_channel_id or "").strip().upper()
-    if tarjetas and canal == tarjetas:
-        raise ToolError(
-            f"{canal} is the channel where the agent posts its cards: it can never be "
-            "watched (the agent would end up reading its own cards)"
-        )
+    respaldo = list(ajustes.slack_channel_ids)
 
     def operacion(cur, email: str) -> Resultado:
-        cur.execute(
-            "select public.mcp_canal_agregar(%s, %s, %s, %s) as r",
-            (email, canal, tarjetas or None, list(ajustes.slack_channel_ids)),
+        canal = _resolver_canal(cur, channel)
+        if watching and tarjetas and canal == tarjetas:
+            raise ToolError(
+                f"{canal} is the channel where the agent posts its cards: it can never be "
+                "watched (the agent would end up reading its own cards)"
+            )
+        cur.execute("select public._canales_actuales(%s) as r", (respaldo,))
+        actuales = list(cur.fetchone()["r"] or [])
+        notas = (
+            [
+                (
+                    "The agent is in automatic mode: it reads every channel its reader account "
+                    "is in, so this manual list is not in use right now."
+                )
+            ]
+            if _valor(cur, canales.CLAVE_MODO_TODOS) is True
+            else []
         )
-        r = cur.fetchone()["r"]
+
+        def respuesta(resumen: str, lista: list[str], cambiado: bool) -> dict:
+            return mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": cambiado,
+                    "channel": _canales_vistos(cur, [canal])[0],
+                    "watching": canal in lista,
+                    "channels": _canales_vistos(cur, lista),
+                    "watched_count": len(lista),
+                    "max_manual": canales.MAXIMO,
+                    "notes": notas,
+                },
+                ["list_channels shows every channel and whether the reader is a member."],
+            )
+
+        if (canal in actuales) == watching:
+            # Ya estaba como se pide: no se escribe nada, y se dice.
+            raise _Directa(
+                respuesta(
+                    "That channel was already watched; nothing changed."
+                    if watching
+                    else "That channel was not being watched; nothing changed.",
+                    actuales,
+                    False,
+                )
+            )
+        if watching:
+            r = _llamar(
+                cur,
+                "select public.mcp_canal_agregar(%s, %s, %s, %s) as r",
+                (email, canal, tarjetas or None, respaldo),
+            )
+        else:
+            r = _llamar(
+                cur, "select public.mcp_canal_quitar(%s, %s, %s) as r", (email, canal, respaldo)
+            )
+        lista = list(r["canales"])
+        if not lista and respaldo:
+            # Una lista vacía en la base significa "sin valor del panel" y el worker
+            # vuelve a la del entorno (ver secretos.slack_channel_ids): hay que decirlo.
+            notas.append(
+                "The watched list is now empty, so the SLACK_CHANNEL_IDS list from the "
+                "worker's environment takes over again."
+            )
         return Resultado(
-            respuesta=_respuesta_canales(cur, "agregado", canal, r, ajustes.slack_channel_ids),
+            respuesta=respuesta(
+                f"Now watching {_plural(len(lista), 'channel', 'channels')}. The agent "
+                "picks the change up within a couple of minutes.",
+                lista,
+                True,
+            ),
             cambio={"canales": {"antes": r["antes"], "despues": r["canales"]}},
             estado={"canales": r["canales"]},
             clave=CLAVE_CANALES,
         )
 
-    return _escribir("canal_agregar", operacion)
+    return _escribir("set_channel_watch", operacion)
 
 
-def canal_quitar(channel_id: str) -> dict:
-    """QUITA un canal de los que el agente vigila (lo mismo que Settings → Watched
-    channels del panel). Deja de leerse en el siguiente sondeo; los mensajes y las
-    señales que ese canal ya trajo se quedan donde están. Un canal que no se vigila es un
-    error. Úsala solo cuando la persona del equipo lo pida de forma explícita. Devuelve la
-    lista de canales resultante."""
-    canal = _canal_normalizado(channel_id)
-    ajustes = load_settings()
+# ---------------------------------------------------------------------------------
+# Las listas de evento
+# ---------------------------------------------------------------------------------
+
+
+def _evento_breve(fila: dict) -> dict:
+    return {
+        "event_id": fila["id"],
+        "name": _f(fila["nombre"], "event-name"),
+        "panel_url": mcp_ingles.url_evento(fila["id"]),
+    }
+
+
+def _evento(cur, referencia: str) -> dict:
+    """La lista de evento (activa) que nombra `referencia`: su id o parte de su nombre."""
+    bruto = (referencia or "").strip()
+    columnas = "id::text as id, nombre"
+    filas: list[dict] = []
+    try:
+        por_id = str(uuid.UUID(bruto))
+    except ValueError:
+        por_id = None
+    if por_id is not None:
+        cur.execute(f"select {columnas} from listas_evento where activa and id = %s", (por_id,))
+        filas = cur.fetchall()
+    elif bruto:
+        cur.execute(
+            f"select {columnas} from listas_evento where activa and nombre ilike %s "
+            "order by created_at desc, id limit %s",
+            (f"%{_comodines(bruto)}%", MAX_CANDIDATOS + 1),
+        )
+        filas = cur.fetchall()
+        exactas = [f for f in filas if f["nombre"].strip().lower() == bruto.lower()]
+        if len(exactas) == 1:
+            filas = exactas
+    if len(filas) == 1:
+        return filas[0]
+    if filas:
+        filas = filas[:MAX_CANDIDATOS]
+        resumen = (
+            f"{len(filas)} events match that name. Ask which one is meant, then call again "
+            "with its event_id."
+        )
+    else:
+        cur.execute(
+            f"select {columnas} from listas_evento where activa "
+            "order by created_at desc, id limit %s",
+            (MAX_CANDIDATOS,),
+        )
+        filas = cur.fetchall()
+        resumen = (
+            "No event matches that name. Ask which event is meant, then call again with "
+            "its event_id."
+            if filas
+            else "There are no event lists yet."
+        )
+    raise _Directa(
+        mcp_ingles.respuesta(
+            resumen,
+            {
+                "ok": False,
+                "changed": False,
+                "found": False,
+                "events": [_evento_breve(f) for f in filas],
+            },
+            ["Call log_event_meeting again with event set to one event_id."],
+        )
+    )
+
+
+def _asistente_breve(fila: dict) -> dict:
+    return {
+        "slack_user_id": fila["slack_user_id"],
+        "name": _f(fila["nombre"], "slack-name"),
+        "company": _f(fila["empresa"], "slack-company"),
+        "person_id": str(fila["prospect_id"]) if fila["prospect_id"] else None,
+    }
+
+
+def _asistente(cur, lista_id: str, referencia: str) -> dict:
+    """Quién de esa lista: su id de Slack o parte de su nombre. Solo quien sale en la
+    lista (sigue en el canal y no es un bot), que es lo que enseña el panel."""
+    bruto = (referencia or "").strip()
+    columnas = "slack_user_id, nombre, empresa, prospect_id"
+    filas: list[dict] = []
+    if _ID_SLACK.match(bruto):
+        cur.execute(
+            f"select {columnas} from lista_asistentes_vista "
+            "where lista_id = %s and slack_user_id = %s",
+            (lista_id, bruto),
+        )
+        filas = cur.fetchall()
+    if not filas and bruto:
+        cur.execute(
+            f"select {columnas} from lista_asistentes_vista "
+            "where lista_id = %s and nombre ilike %s order by nombre, slack_user_id limit %s",
+            (lista_id, f"%{_comodines(bruto)}%", MAX_CANDIDATOS + 1),
+        )
+        filas = cur.fetchall()
+        exactas = [f for f in filas if (f["nombre"] or "").strip().lower() == bruto.lower()]
+        if len(exactas) == 1:
+            filas = exactas
+    if len(filas) == 1:
+        return filas[0]
+    filas = filas[:MAX_CANDIDATOS]
+    raise _Directa(
+        mcp_ingles.respuesta(
+            f"{len(filas)} attendees match that name. Ask which one is meant, then call "
+            "again with their slack_user_id."
+            if filas
+            else "No attendee of that event matches that name or id.",
+            {
+                "ok": False,
+                "changed": False,
+                "found": False,
+                "candidates": [_asistente_breve(f) for f in filas],
+            },
+            [
+                "Call log_event_meeting again with attendee set to one slack_user_id."
+                if filas
+                else "Use get_event_shortlist to see who is on the list."
+            ],
+        )
+    )
+
+
+@_directa
+def log_event_meeting(
+    event: Annotated[str, Field(description="Event name or event_id. Example: 'Miami dinner'.")],
+    attendee: Annotated[
+        str, Field(description="Attendee's name or Slack user id. Example: 'Ada Ruiz'.")
+    ],
+    note: Annotated[
+        str,
+        Field(
+            description="Optional note about the conversation, up to 4000 characters. "
+            "Default empty."
+        ),
+    ] = "",
+) -> dict:
+    """CHANGES an attendee of an event list to talked to and stores an optional note about the conversation, the same as the event page in the panel: use it when the person says they met or talked to someone at an event. The agent then copies the meeting and the note to HubSpot. Only call it when the person explicitly asks. Returns the attendee and how many notes they have. If the event or the attendee is ambiguous it returns the candidates instead of guessing."""
+    nota = _texto(note, NOTA_EVENTO_MAXIMA, "note")
 
     def operacion(cur, email: str) -> Resultado:
-        cur.execute(
-            "select public.mcp_canal_quitar(%s, %s, %s) as r",
-            (email, canal, list(ajustes.slack_channel_ids)),
+        lista = _evento(cur, event)
+        quien = _asistente(cur, lista["id"], attendee)
+        r = _llamar(
+            cur,
+            "select public.mcp_evento_hablado(%s, %s, %s, %s) as r",
+            (email, lista["id"], quien["slack_user_id"], nota or None),
         )
-        r = cur.fetchone()["r"]
+        if not r["cambio"]:
+            resumen = "This attendee was already marked as talked to; nothing changed."
+        else:
+            resumen = (
+                "Already marked as talked to at the event"
+                if r["ya_hablado"]
+                else "Marked as talked to at the event"
+            )
+            resumen += "; note saved." if r["nota_id"] else "."
+            resumen += _hubspot(r["hubspot_encendido"])
         return Resultado(
-            respuesta=_respuesta_canales(cur, "quitado", canal, r, ajustes.slack_channel_ids),
-            cambio={"canales": {"antes": r["antes"], "despues": r["canales"]}},
-            estado={"canales": r["canales"]},
-            clave=CLAVE_CANALES,
+            respuesta=mcp_ingles.respuesta(
+                resumen,
+                {
+                    "ok": True,
+                    "changed": bool(r["cambio"]),
+                    "event": {"event_id": lista["id"], "name": _f(lista["nombre"], "event-name")},
+                    "attendee": _asistente_breve(quien),
+                    **mcp_ingles.fechas("talked", datetime.fromisoformat(r["hablado_at"])),
+                    "notes_count": r["notas"],
+                },
+                ["get_event_shortlist shows who is left to talk to."],
+            ),
+            cambio={
+                "evento": lista["id"],
+                "asistente": quien["slack_user_id"],
+                "hablado": not r["ya_hablado"],
+                "nota": bool(r["nota_id"]),
+            },
+            estado={"hablado_at": r["hablado_at"], "notas": r["notas"]},
+            prospect_id=str(quien["prospect_id"]) if quien["prospect_id"] else None,
         )
 
-    return _escribir("canal_quitar", operacion)
+    return _escribir("log_event_meeting", operacion)
+
+
+# Lo que `mcp_remoto.py` registra, en este orden. Añadir una herramienta aquí obliga a
+# añadirla a la lista blanca de `tests/test_mcp_escritura.py`.
+HERRAMIENTAS: tuple[Callable[..., dict], ...] = (
+    mark_contacted,
+    mark_replied,
+    discard_person,
+    snooze_alert,
+    add_note,
+    update_research_info,
+    research_person_again,
+    set_person_status,
+    set_channel_watch,
+    log_event_meeting,
+)

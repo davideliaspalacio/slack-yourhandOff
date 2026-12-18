@@ -781,12 +781,5 @@ def estado_sistema() -> dict:
 
 # --- Escritura: las funciones viven en mcp_escritura.py; aquí solo se registran. ---
 _ESCRIBE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-for _herramienta in (
-    mcp_escritura.persona_cambiar_estado,
-    mcp_escritura.persona_ayudar_research,
-    mcp_escritura.persona_reinvestigar,
-    mcp_escritura.ajustar_umbral,
-    mcp_escritura.canal_agregar,
-    mcp_escritura.canal_quitar,
-):
-    mcp.tool(annotations=_ESCRIBE)(_herramienta)
+for _h in getattr(mcp_escritura, "HERRAMIENTAS", ()):
+    mcp.tool(annotations=_ESCRIBE)(_h)
