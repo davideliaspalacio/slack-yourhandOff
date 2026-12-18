@@ -14,14 +14,18 @@ Dos comprobaciones, en este orden y siempre las dos:
 
 1. La contraseña, contra Supabase. Supabase deja registrarse a cualquiera, así que esto
    solo prueba que el correo es de quien lo escribe.
-2. Que ese correo esté en `panel_users`, igual que `is_panel_user()` en el panel y que
-   `_mcp_exigir_panel` en el MCP. Una contraseña correcta de alguien que no está en el
-   equipo no obtiene nada.
+2. Que ese correo pueda usar el MCP: estar en `panel_users` Y en la lista `mcp_emails`
+   (migración 0061, función `mcp_permitido`). Una contraseña correcta de alguien que no
+   está en la lista no obtiene nada: ni código, ni sesión.
 
 El orden importa para no filtrar quién existe: se pregunta siempre a Supabase, aunque el
-correo no esté en panel_users, y el mensaje de error es el mismo en los dos casos. Lo que
-el token de Supabase trae (su `user.email`) es lo que se usa como identidad, no lo que
-venía en el formulario.
+correo no esté en la lista. Con la contraseña MAL (o un correo que no existe) el mensaje
+es uno solo y no dice cuál de las dos cosas pasó. Con la contraseña BIEN y el correo
+fuera de la lista el resultado es `NO_PERMITIDO` y la página lo dice claro: quien llega
+ahí ya demostró que el correo es suyo, así que no se le cuenta nada de nadie más, y sin
+esa frase una persona del equipo se quedaría probando contraseñas que ya eran correctas.
+Lo que el token de Supabase trae (su `user.email`) es lo que se usa como identidad, no
+lo que venía en el formulario.
 
 Nada de esto entra en un log, en el ledger ni en un mensaje de error: ni la contraseña,
 ni el access token que devuelve Supabase (que se descarta: aquí solo interesa el correo).
@@ -43,15 +47,19 @@ logger = logging.getLogger(__name__)
 TIMEOUT_SEGUNDOS = 10.0
 
 OK, RECHAZADO, NO_DISPONIBLE = "ok", "rechazado", "no_disponible"
+# La contraseña era correcta, pero la persona no está en la lista de quienes usan el MCP.
+NO_PERMITIDO = "no_permitido"
 
 
 def verificar(settings: Settings, email: str, password: str) -> tuple[str, str | None]:
     """`(resultado, correo)`. El correo es el que confirma Supabase, en minúsculas.
 
-    "rechazado" tapa los tres casos que no deben distinguirse desde fuera: la contraseña
-    no es, el correo no existe en Supabase, o existe pero no está en `panel_users`.
-    "no_disponible" es solo un fallo de Supabase (red, 5xx): eso sí se distingue, porque
-    decirle "contraseña incorrecta" a quien la escribió bien manda a nadie a ningún sitio.
+    "rechazado" tapa los dos casos que no deben distinguirse desde fuera: la contraseña
+    no es, o el correo no existe en Supabase. "no_permitido" es la contraseña correcta de
+    alguien fuera de la lista del MCP (ver la cabecera). "no_disponible" es un fallo de
+    Supabase (red, 5xx) o de la base al leer la lista: eso sí se distingue, porque
+    decirle "contraseña incorrecta" a quien la escribió bien manda a nadie a ningún
+    sitio, y porque sin poder leer la lista no entra nadie.
     """
     if not settings.supabase_url or not settings.supabase_publishable_key:
         logger.error("oauth: falta SUPABASE_URL o SUPABASE_PUBLISHABLE_KEY")
@@ -96,16 +104,25 @@ def verificar(settings: Settings, email: str, password: str) -> tuple[str, str |
         return NO_DISPONIBLE, None
 
     correo = confirmado.strip().lower()
-    if not es_del_panel(correo):
-        logger.warning("oauth: login correcto de un correo que no está en panel_users")
-        return RECHAZADO, None
+    try:
+        pasa = puede_usar_mcp(correo)
+    except Exception as exc:  # noqa: BLE001 - sin poder leer la lista, no entra nadie
+        logger.error("oauth: no se pudo leer la lista de permitidos: %s", type(exc).__name__)
+        return NO_DISPONIBLE, None
+    if not pasa:
+        logger.warning("oauth: login correcto de un correo fuera de la lista del MCP")
+        return NO_PERMITIDO, None
     return OK, correo
 
 
-def es_del_panel(email: str) -> bool:
-    """Lo mismo que `is_panel_user()` para un llamante identificado por correo.
-    `panel_users.email` está siempre en minúsculas (check de 0006)."""
-    return (
-        db.fetch_one("select 1 as ok from panel_users where email = %s", (email.lower(),))
-        is not None
-    )
+def puede_usar_mcp(email: str) -> bool:
+    """Si este correo puede usar el MCP remoto: está en `panel_users` Y en la lista
+    `mcp_emails` de `config` (función `mcp_permitido`, migración 0061).
+
+    La lista vacía es nadie. No hay caché: se pregunta cada vez, así que quitar un correo
+    surte efecto en la petición siguiente. Si la base falla, la excepción sube: quien
+    llama tiene que negar, nunca dejar pasar."""
+    if not email:
+        return False
+    fila = db.fetch_one("select public.mcp_permitido(%s) as ok", (email,))
+    return bool(fila and fila["ok"])

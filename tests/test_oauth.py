@@ -25,13 +25,17 @@ from fastapi.testclient import TestClient
 
 from handoff_agent import db
 from handoff_agent.web import app as web_app
-from handoff_agent.web import oauth
+from handoff_agent.web import oauth, oauth_login
 from handoff_agent.web import oauth_almacen as almacen
+from tests.test_mcp_auth import es_el_tope, permitir_mcp
 from tests.test_panel_rls import as_user
 
 ANA = "ana@example.com"
 BEA = "bea@example.com"
 EXTRANO = "intruso@example.com"
+# Está en el panel, pero no en la lista de quienes pueden usar el MCP (0061).
+CARLA = "carla@example.com"
+NO_PERMITIDA = "This account is not allowed to connect an assistant to Handoff."
 PASSWORD = "no-es-la-de-nadie"
 
 BASE = "https://handoff.example"
@@ -49,8 +53,10 @@ ID_RE = re.compile(r'name="request_id" value="([^"]+)"')
 
 @pytest.fixture
 def equipo(conn):
-    for email in (ANA, BEA):
+    """Ana y Bea: en el panel y en la lista del MCP. Carla: solo en el panel."""
+    for email in (ANA, BEA, CARLA):
         db.execute("insert into panel_users (email) values (%s)", (email,))
+    permitir_mcp(ANA, BEA)
 
 
 @pytest.fixture
@@ -295,12 +301,62 @@ def test_the_redirect_uris_real_clients_use_are_accepted(cli, uri):
     assert registrar(cli, redirect_uris=[uri]).status_code == 201
 
 
-def test_a_client_asking_for_a_secret_or_the_wrong_grant_is_refused(cli):
-    malo = registrar(cli, token_endpoint_auth_method="client_secret_post")
-    assert malo.status_code == 400
-    assert malo.json()["error"] == "invalid_client_metadata"
+@pytest.mark.parametrize("metodo", ["client_secret_post", "client_secret_basic", "none"])
+def test_a_client_asking_for_a_secret_is_registered_as_public_and_told_so(cli, metodo):
+    """RFC 7591 §3.2.1: el servidor puede sustituir lo pedido. Hay asistentes que piden
+    secreto por defecto; se les registra igual, sin secreto, y la respuesta lo dice."""
+    respuesta = registrar(cli, token_endpoint_auth_method=metodo)
+    assert respuesta.status_code == 201
+    datos = respuesta.json()
+    assert datos["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in datos
+    assert "client_secret_expires_at" not in datos
+    # Y en la base tampoco hay nada que se parezca a un secreto.
+    assert not [c for c in db.fetch_one("select * from oauth_clients") if "secret" in c]
+
+
+def test_such_a_client_still_needs_pkce_and_gets_tokens_without_a_secret(cli):
+    """Pedir secreto no cambia nada del canje: PKCE sigue siendo lo que lo protege."""
+    cid = client_id(cli, token_endpoint_auth_method="client_secret_post")
+    verifier, reto = pkce()
+    sin_pkce = autorizar(cli, cid, None, code_challenge=None, code_challenge_method=None)
+    assert codigo_de(sin_pkce)["error"] == "invalid_request"
+    with respx.mock:
+        gotrue()
+        codigo = codigo_de(entrar(cli, id_de_solicitud(autorizar(cli, cid, reto))))["code"]
+    assert canjear(cli, cid, codigo, "x" * 43).json()["error"] == "invalid_grant"
+    with respx.mock:
+        gotrue()
+        codigo = codigo_de(entrar(cli, id_de_solicitud(autorizar(cli, cid, reto))))["code"]
+    assert canjear(cli, cid, codigo, verifier, client_secret="lo-que-sea").status_code == 200
+
+
+def test_a_client_asking_for_an_auth_method_we_cannot_serve_or_the_wrong_grant_is_refused(cli):
+    for metodo in ("private_key_jwt", "tls_client_auth", "client_secret_jwt", "", 7):
+        malo = registrar(cli, token_endpoint_auth_method=metodo)
+        assert malo.status_code == 400
+        assert malo.json()["error"] == "invalid_client_metadata"
     assert registrar(cli, grant_types=["client_credentials"]).status_code == 400
     assert registrar(cli, response_types=["token"]).status_code == 400
+
+
+def test_a_refused_registration_logs_why_but_never_the_uri_or_the_body(cli, caplog):
+    caplog.set_level(logging.DEBUG)
+    registrar(cli, redirect_uris=["http://secreto.example/vuelta"], client_name="NombreRaro")
+    registrar(cli, token_endpoint_auth_method="private_key_jwt")
+    assert "registro rechazado (invalid_redirect_uri)" in caplog.text
+    assert "registro rechazado (invalid_client_metadata)" in caplog.text
+    assert "secreto.example" not in caplog.text
+    assert "NombreRaro" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "uri", ["cursor://anysphere.cursor-mcp/oauth/callback", "vscode://x/cb", "myapp:/cb"]
+)
+def test_a_private_scheme_without_a_dot_is_still_refused(cli, uri):
+    """La regla del punto (RFC 8252 §7.1) es la que deja fuera `javascript:` y `data:`
+    sin lista negra. No se ha abierto, a propósito."""
+    assert registrar(cli, redirect_uris=[uri]).status_code == 400
 
 
 def test_a_body_that_is_not_json_is_a_400_not_a_500(cli):
@@ -354,7 +410,8 @@ def test_a_redirect_uri_that_is_not_exactly_the_registered_one_never_redirects(c
         ({"code_challenge_method": "plain"}, "invalid_request"),
         ({"code_challenge_method": None}, "invalid_request"),
         ({"response_type": "token"}, "unsupported_response_type"),
-        ({"scope": "mcp admin"}, "invalid_scope"),
+        ({"scope": 'mcp "admin"'}, "invalid_scope"),  # no es una lista de scopes
+        ({"scope": "mcp " + "x" * 600}, "invalid_scope"),
         ({"resource": "https://otro.example/mcp"}, "invalid_target"),
     ],
 )
@@ -420,15 +477,71 @@ def test_a_wrong_password_gives_no_code_and_says_nothing_useful(cli):
 
 
 @respx.mock
-def test_an_email_outside_the_team_gets_nothing_even_with_the_right_password(cli):
-    gotrue(EXTRANO)
+@pytest.mark.parametrize("quien", [EXTRANO, CARLA])
+def test_the_right_password_of_someone_outside_the_list_gets_a_clear_refusal_and_nothing_else(
+    cli, quien
+):
+    """Fuera del panel, o en el panel pero fuera de la lista: lo mismo. La contraseña es
+    correcta, así que se dice claro por qué no entra; no hay código, ni sesión."""
+    gotrue(quien)
     pagina = autorizar(cli, client_id(cli), pkce()[1])
-    respuesta = entrar(cli, id_de_solicitud(pagina), EXTRANO)
-    assert respuesta.status_code == 401
-    # Exactamente el mismo mensaje que con la contraseña mal: desde fuera no se puede
-    # saber si ese correo existe ni si está en el equipo.
-    assert "Incorrect email or password" in respuesta.text
+    respuesta = entrar(cli, id_de_solicitud(pagina), quien)
+    assert respuesta.status_code == 403
+    assert "location" not in respuesta.headers
+    assert NO_PERMITIDA in respuesta.text
+    assert "Access is limited to an approved list of people." in respuesta.text
+    assert "Incorrect" not in respuesta.text
     assert db.fetch_one("select count(*) as n from oauth_sesiones")["n"] == 0
+    assert db.fetch_one("select count(*) as n from oauth_tokens")["n"] == 0
+    assert db.fetch_one("select code_hash, email from oauth_solicitudes") == {
+        "code_hash": None,
+        "email": None,
+    }
+    # No es un intento fallido de contraseña: no se le cobra espera por ello.
+    assert db.fetch_all("select clave from oauth_intentos where clave like %s", ("email:%",)) == []
+
+
+@respx.mock
+def test_a_wrong_password_reads_the_same_whether_or_not_the_email_is_on_the_list(cli):
+    """Sin la contraseña no se aprende nada: ni si el correo existe, ni si está en la lista."""
+    gotrue(status=400)
+    textos = []
+    for quien in (ANA, CARLA, EXTRANO):
+        pagina = autorizar(cli, client_id(cli), pkce()[1])
+        respuesta = entrar(cli, id_de_solicitud(pagina), quien)
+        assert respuesta.status_code == 401
+        assert NO_PERMITIDA not in respuesta.text
+        textos.append(re.sub(r'value="[^"]*"', "", respuesta.text))
+        # El freno por IP no es lo que se compara aquí.
+        db.execute("delete from oauth_intentos")
+    assert textos[0] == textos[1] == textos[2]
+
+
+@respx.mock
+def test_with_an_empty_list_nobody_signs_in(cli):
+    permitir_mcp()
+    gotrue(ANA)
+    pagina = autorizar(cli, client_id(cli), pkce()[1])
+    respuesta = entrar(cli, id_de_solicitud(pagina), ANA)
+    assert respuesta.status_code == 403
+    assert NO_PERMITIDA in respuesta.text
+    assert db.fetch_one("select count(*) as n from oauth_sesiones")["n"] == 0
+
+
+@respx.mock
+def test_if_the_list_cannot_be_read_nobody_signs_in(cli, monkeypatch):
+    def roto(email):
+        raise psycopg.OperationalError("la base no contesta")
+
+    monkeypatch.setattr(oauth_login, "puede_usar_mcp", roto)
+    gotrue(ANA)
+    pagina = autorizar(cli, client_id(cli), pkce()[1])
+    respuesta = entrar(cli, id_de_solicitud(pagina), ANA)
+    assert respuesta.status_code == 503
+    assert "location" not in respuesta.headers
+    assert "check your sign-in right now. Try again in a moment." in respuesta.text
+    assert "Incorrect" not in respuesta.text
+    assert db.fetch_one("select code_hash from oauth_solicitudes")["code_hash"] is None
 
 
 @respx.mock
@@ -677,6 +790,42 @@ def test_someone_taken_off_the_team_between_login_and_exchange_gets_no_token(cli
     assert canjear(cli, cid, codigo, verifier).json()["error"] == "invalid_grant"
 
 
+@respx.mock
+def test_someone_taken_off_the_list_between_login_and_exchange_gets_no_token(cli):
+    gotrue()
+    cid = client_id(cli)
+    verifier, reto = pkce()
+    pagina = autorizar(cli, cid, reto)
+    codigo = codigo_de(entrar(cli, id_de_solicitud(pagina)))["code"]
+    permitir_mcp(BEA)
+    respuesta = canjear(cli, cid, codigo, verifier)
+    assert respuesta.status_code == 400
+    assert respuesta.json() == {
+        "error": "invalid_grant",
+        "error_description": "this account is not allowed to connect",
+    }
+    assert db.fetch_one("select count(*) as n from oauth_sesiones")["n"] == 0
+    assert db.fetch_one("select count(*) as n from oauth_tokens")["n"] == 0
+
+
+@respx.mock
+def test_if_the_list_cannot_be_read_at_the_exchange_no_token_is_issued(cli, monkeypatch):
+    gotrue()
+    cid = client_id(cli)
+    verifier, reto = pkce()
+    codigo = codigo_de(entrar(cli, id_de_solicitud(autorizar(cli, cid, reto))))["code"]
+
+    def roto(email):
+        raise psycopg.OperationalError("la base no contesta")
+
+    monkeypatch.setattr(oauth_login, "puede_usar_mcp", roto)
+    respuesta = canjear(cli, cid, codigo, verifier)
+    assert respuesta.status_code == 503
+    assert respuesta.json()["error"] == "temporarily_unavailable"
+    assert "access_token" not in respuesta.text
+    assert db.fetch_one("select count(*) as n from oauth_tokens")["n"] == 0
+
+
 def test_an_unsupported_grant_type_is_refused(cli):
     respuesta = cli.post("/oauth/token", data={"grant_type": "client_credentials"})
     assert respuesta.status_code == 400
@@ -751,6 +900,72 @@ def test_refreshing_does_not_work_for_someone_off_the_team_or_a_revoked_session(
     assert db.fetch_one("select revocado_at from oauth_sesiones")["revocado_at"] is not None
 
 
+def test_refreshing_does_not_work_for_someone_taken_off_the_list(cli):
+    cid, _, tokens = conectar(cli)
+    refresh = tokens.json()["refresh_token"]
+    permitir_mcp(BEA)
+    respuesta = cli.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": cid},
+    )
+    # `invalid_grant`, que es lo que hace que el cliente deje de reintentar y pida
+    # conectar de nuevo.
+    assert respuesta.status_code == 400
+    assert respuesta.json() == {
+        "error": "invalid_grant",
+        "error_description": "this account is not allowed to connect",
+    }
+    assert "access_token" not in respuesta.text
+    assert db.fetch_one("select revocado_at from oauth_sesiones")["revocado_at"] is not None
+    # Volver a la lista no resucita la sesión: hay que conectar otra vez.
+    permitir_mcp(ANA, BEA)
+    assert llamada_mcp(cli, tokens.json()["access_token"]).status_code == 401
+
+
+def test_if_the_list_cannot_be_read_a_refresh_issues_nothing(cli, monkeypatch):
+    cid, _, tokens = conectar(cli)
+
+    def roto(email):
+        raise psycopg.OperationalError("la base no contesta")
+
+    monkeypatch.setattr(oauth_login, "puede_usar_mcp", roto)
+    respuesta = cli.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": tokens.json()["refresh_token"],
+            "client_id": cid,
+        },
+    )
+    assert respuesta.status_code == 503
+    assert "access_token" not in respuesta.text
+
+
+def test_an_oauth_session_of_someone_taken_off_the_list_is_403_on_the_next_request(cli):
+    """Sin caché: el access token sigue siendo válido, pero la persona ya no puede."""
+    _, _, tokens = conectar(cli)
+    access = tokens.json()["access_token"]
+    assert llamada_mcp(cli, access).status_code == 200
+    permitir_mcp(BEA)
+    respuesta = llamada_mcp(cli, access)
+    assert respuesta.status_code == 403
+    assert respuesta.json() == {
+        "error": "This account is not allowed to use the Handoff MCP server. "
+        "Access is limited to an approved list of people."
+    }
+    # Sin desafío: el cliente no debe volver a lanzar el OAuth, que no arreglaría nada.
+    assert "www-authenticate" not in respuesta.headers
+    # La sesión no se revoca por esto: devolverla a la lista le devuelve el acceso.
+    permitir_mcp(ANA)
+    assert llamada_mcp(cli, access).status_code == 200
+
+
+def test_an_oauth_session_of_someone_taken_off_the_panel_is_403_too(cli):
+    _, _, tokens = conectar(cli)
+    db.execute("delete from panel_users where email = %s", (ANA,))
+    assert llamada_mcp(cli, tokens.json()["access_token"]).status_code == 403
+
+
 # --- caducidad y revocación ------------------------------------------------------
 
 
@@ -820,7 +1035,7 @@ def test_the_daily_cap_applies_to_an_oauth_session_and_a_refresh_does_not_reset_
     access = tokens.json()["access_token"]
     assert llamada_mcp(cli, access).status_code == 200
     assert llamada_mcp(cli, access).status_code == 200
-    assert llamada_mcp(cli, access).status_code == 429
+    assert es_el_tope(llamada_mcp(cli, access))
 
     # Un token nuevo por refresh NO devuelve el cupo: el contador vive en la sesión.
     nuevo = cli.post(
@@ -831,7 +1046,7 @@ def test_the_daily_cap_applies_to_an_oauth_session_and_a_refresh_does_not_reset_
             "client_id": cid,
         },
     ).json()["access_token"]
-    assert llamada_mcp(cli, nuevo).status_code == 429
+    assert es_el_tope(llamada_mcp(cli, nuevo))
     assert db.fetch_one("select usos_hoy from oauth_sesiones")["usos_hoy"] == 2
 
 
@@ -1043,3 +1258,219 @@ def test_el_login_permite_redirigir_al_callback_del_cliente(cli):
 def test_una_pagina_de_error_no_abre_la_politica(cli):
     r = cli.get("/oauth/authorize", params={"response_type": "code", "client_id": "cli_nope"})
     assert "form-action 'self';" in r.headers["content-security-policy"]
+
+
+# --- compatibilidad con clientes que no son Claude --------------------------------
+# Cada tolerancia va con su negativa: qué sigue sin poder hacerse.
+
+
+@pytest.mark.parametrize(
+    ("registrada", "usada"),
+    [
+        ("http://localhost/callback", "http://localhost:51703/callback"),
+        ("http://localhost:8787/callback", "http://localhost:3118/callback"),
+        ("http://127.0.0.1/oauth/callback", "http://127.0.0.1:40123/oauth/callback"),
+        ("http://127.0.0.1:1/oauth/callback", "http://127.0.0.1/oauth/callback"),
+        ("http://[::1]/cb", "http://[::1]:9000/cb"),
+    ],
+)
+@respx.mock
+def test_a_loopback_redirect_matches_on_any_port_and_the_code_is_bound_to_the_one_used(
+    cli, registrada, usada
+):
+    """RFC 8252 §7.3: una app de escritorio abre un puerto efímero cada vez."""
+    gotrue()
+    cid = client_id(cli, redirect_uris=[registrada])
+    verifier, reto = pkce()
+    pagina = autorizar(cli, cid, reto, redirect_uri=usada)
+    assert pagina.status_code == 200
+    redireccion = entrar(cli, id_de_solicitud(pagina))
+    assert redireccion.headers["location"].startswith(usada + "?")
+    codigo = codigo_de(redireccion)["code"]
+    # El canje exige la URI exacta que se usó, no la registrada ni otro puerto.
+    if registrada != usada:
+        malo = canjear(cli, cid, codigo, verifier, redirect_uri=registrada)
+        assert malo.json()["error"] == "invalid_grant"
+
+
+@respx.mock
+def test_the_loopback_code_is_exchanged_with_the_exact_uri_used(cli):
+    gotrue()
+    usada = "http://localhost:51703/callback"
+    cid = client_id(cli, redirect_uris=["http://localhost/callback"])
+    verifier, reto = pkce()
+    pagina = autorizar(cli, cid, reto, redirect_uri=usada)
+    codigo = codigo_de(entrar(cli, id_de_solicitud(pagina)))["code"]
+    assert canjear(cli, cid, codigo, verifier, redirect_uri=usada).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("registrada", "usada"),
+    [
+        # Otro host de loopback, otra ruta, otra query, https: nada de eso es "otro puerto".
+        ("http://localhost/callback", "http://127.0.0.1:5000/callback"),
+        ("http://localhost/callback", "http://localhost:5000/callback/x"),
+        ("http://localhost/callback", "http://localhost:5000/callback?next=https://malo.example"),
+        ("http://localhost/callback", "http://localhost:5000/otra"),
+        ("http://localhost/callback", "https://localhost:5000/callback"),
+        ("http://localhost/callback", "http://localhost:5000/callback#frag"),
+        # Trucos para que "localhost" no sea el host de verdad.
+        ("http://localhost/callback", "http://localhost@malo.example/callback"),
+        ("http://localhost/callback", "http://localhost:5000@malo.example/callback"),
+        ("http://localhost/callback", "http://usuario@localhost:5000/callback"),
+        ("http://localhost/callback", "http://localhost.malo.example:5000/callback"),
+        ("http://localhost/callback", "http://malo.example:5000/callback"),
+        ("http://localhost/callback", "http://localhost:puerto/callback"),
+        ("http://localhost/callback", "http://localhost:99999/callback"),
+        # Lo que no es loopback sigue siendo exacto, puerto incluido.
+        ("https://claude.example/cb", "https://claude.example:8443/cb"),
+        ("https://claude.example:8443/cb", "https://claude.example/cb"),
+        ("com.example.app:/cb", "com.example.app:/cb2"),
+    ],
+)
+def test_the_loopback_allowance_does_not_open_anything_else(cli, registrada, usada):
+    cid = client_id(cli, redirect_uris=[registrada])
+    respuesta = autorizar(cli, cid, pkce()[1], redirect_uri=usada)
+    assert respuesta.status_code == 400
+    assert "location" not in respuesta.headers
+    assert db.fetch_one("select count(*) as n from oauth_solicitudes")["n"] == 0
+
+
+@pytest.mark.parametrize(
+    "scope",
+    ["mcp openid", "openid offline_access", "mcp offline_access profile email", "admin", "", " "],
+)
+@respx.mock
+def test_unknown_scopes_are_ignored_and_only_mcp_is_ever_granted(cli, scope):
+    """`openid`, `offline_access` y compañía no tumban la conexión ni conceden nada: el
+    token dice el scope que de verdad tiene, que es el único que existe."""
+    gotrue()
+    cid = client_id(cli)
+    verifier, reto = pkce()
+    pagina = autorizar(cli, cid, reto, scope=scope)
+    assert pagina.status_code == 200
+    codigo = codigo_de(entrar(cli, id_de_solicitud(pagina)))["code"]
+    tokens = canjear(cli, cid, codigo, verifier).json()
+    assert tokens["scope"] == "mcp"
+    assert db.fetch_one("select scope from oauth_sesiones")["scope"] == "mcp"
+    assert db.fetch_one("select scope from oauth_solicitudes")["scope"] == "mcp"
+
+
+@pytest.mark.parametrize(
+    "ruta",
+    [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ],
+)
+def test_the_metadata_answers_head_too(cli, ruta):
+    respuesta = cli.head(ruta)
+    assert respuesta.status_code == 200
+    assert respuesta.headers["access-control-allow-origin"] == "*"
+
+
+def test_the_metadata_still_promises_only_what_is_enforced(cli):
+    datos = cli.get("/.well-known/oauth-authorization-server").json()
+    assert datos["code_challenge_methods_supported"] == ["S256"]
+    assert datos["token_endpoint_auth_methods_supported"] == ["none"]
+    assert datos["scopes_supported"] == ["mcp"]
+    assert datos["client_id_metadata_document_supported"] is False
+
+
+# --- la página de login: a dónde vuelve, y sin nombrar a ningún asistente ---------
+
+
+def test_the_login_page_says_where_the_person_will_be_sent_back(cli):
+    """El nombre lo declara el cliente (cualquiera puede llamarse "ChatGPT"); el destino
+    es el redirect_uri registrado, y es lo que se enseña."""
+    cid = client_id(cli, client_name="ChatGPT")
+    pagina = autorizar(cli, cid, pkce()[1])
+    assert "You will be returned to claude.example." in pagina.text
+    assert "An application calling itself &quot;ChatGPT&quot; is asking to connect" in pagina.text
+    assert "If you did not start this from your own assistant, close this window." in pagina.text
+    # El host, no la URL entera.
+    assert CALLBACK not in pagina.text
+
+
+@pytest.mark.parametrize(
+    ("uri", "frase"),
+    [
+        (
+            "http://localhost:8787/callback",
+            "You will be returned to an application running on this computer.",
+        ),
+        (
+            "http://127.0.0.1:8976/oauth/callback",
+            "You will be returned to an application running on this computer.",
+        ),
+        (
+            "com.example.app:/oauth/callback",
+            "You will be returned to the application registered as com.example.app.",
+        ),
+        ("https://Chat.Example:8443/cb?x=1", "You will be returned to chat.example."),
+    ],
+)
+def test_the_return_line_for_each_kind_of_client(cli, uri, frase):
+    cid = client_id(cli, redirect_uris=[uri])
+    pagina = autorizar(cli, cid, pkce()[1], redirect_uri=uri)
+    assert pagina.status_code == 200
+    assert frase in pagina.text
+
+
+def test_the_return_host_cannot_be_dressed_up_with_userinfo(cli):
+    """`https://chatgpt.com@malo.example/` vuelve a malo.example, y eso es lo que se dice."""
+    uri = "https://chatgpt.com@malo.example/cb"
+    cid = client_id(cli, redirect_uris=[uri], client_name="ChatGPT")
+    pagina = autorizar(cli, cid, pkce()[1], redirect_uri=uri)
+    assert "You will be returned to malo.example." in pagina.text
+    assert "returned to chatgpt.com" not in pagina.text
+    # Y la política de la página no se abre con un origen que lleve usuario.
+    assert "chatgpt.com@" not in pagina.headers["content-security-policy"]
+
+
+def test_a_client_without_a_name_is_just_an_application(cli):
+    respuesta = cli.post("/oauth/register", json={"redirect_uris": [CALLBACK]})
+    pagina = autorizar(cli, respuesta.json()["client_id"], pkce()[1])
+    assert "An application is asking to connect" in pagina.text
+
+
+def test_the_login_page_names_no_assistant_and_is_in_english(cli):
+    pagina = autorizar(cli, client_id(cli, client_name="Grok"), pkce()[1])
+    assert 'lang="en"' in pagina.text
+    assert "Access is limited to authorised people." in pagina.text
+    assert "You can disconnect it at any time from Settings in the Handoff panel." in pagina.text
+    assert "Connect your Claude" not in pagina.text
+    assert "Only people on the team" not in pagina.text
+    # "Claude" no aparece por nuestra cuenta: solo lo que declare el cliente.
+    assert "Claude" not in pagina.text
+
+
+def test_the_login_page_lets_a_desktop_app_scheme_take_the_redirect(cli):
+    """Un esquema propio no tiene origen: CSP lo nombra por el esquema. Sin esto el
+    navegador bloquea siempre la vuelta a una app de escritorio."""
+    uri = "com.example.app:/oauth/callback"
+    cid = client_id(cli, redirect_uris=[uri])
+    csp = autorizar(cli, cid, pkce()[1], redirect_uri=uri).headers["content-security-policy"]
+    assert "form-action 'self' com.example.app:;" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "default-src 'none'" in csp
+
+
+def test_a_refused_authorization_or_token_logs_why_and_no_secret(cli, caplog):
+    caplog.set_level(logging.DEBUG)
+    cid = client_id(cli)
+    autorizar(cli, cid, pkce()[1], code_challenge_method="plain", state="estado-secreto")
+    cli.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": "hmr_secretisimo", "client_id": cid},
+    )
+    # Solo lo que escribe este servicio: el cliente de pruebas registra sus propias URLs.
+    nuestro = "\n".join(
+        r.getMessage() for r in caplog.records if r.name.startswith("handoff_agent")
+    )
+    assert "autorización rechazada (invalid_request): code_challenge_method must be S256" in nuestro
+    assert "token rechazado (invalid_grant): unknown or expired refresh token" in nuestro
+    assert "estado-secreto" not in nuestro
+    assert "hmr_secretisimo" not in nuestro
+    assert CALLBACK not in nuestro

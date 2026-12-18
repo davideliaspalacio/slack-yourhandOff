@@ -5,7 +5,19 @@ que usan las herramientas de escritura y la auditoría):
 
 * el token estático que cada persona crea en el panel (migración 0023), y
 * un access token OAuth (migración 0026, servidor en `oauth.py`), que es lo que permite
-  conectar Claude desde "Add custom connector" sin copiar ninguna llave.
+  conectar un asistente (Claude, ChatGPT, Grok...) pegando la URL, sin copiar ninguna
+  llave.
+
+QUIÉN PUEDE. Una credencial válida no basta: su dueño tiene que estar en `panel_users`
+Y en la lista `mcp_emails` de `config` (migración 0061, función `mcp_permitido`). Se
+mira en CADA petición y sin caché, para los dos tipos de credencial, así que quitar un
+correo de la lista corta el acceso en la petición siguiente. La lista vacía es nadie, y
+si la base no se puede leer tampoco pasa nadie (503, nunca "por si acaso sí").
+
+La negativa a una credencial válida de alguien fuera de la lista es un 403 SIN
+`WWW-Authenticate`: un 401 haría que el cliente repitiera el OAuth una y otra vez (la
+credencial es buena, lo que falta es permiso, y volver a entrar no lo arregla), y un
+403 con `insufficient_scope` le haría pedir más scopes, que tampoco existen.
 
 Se distinguen por la forma del token, antes de tocar la base: el estático es
 hexadecimal, el de OAuth empieza por `hmo_`. Añadir el OAuth no cambia nada de lo que ya
@@ -18,14 +30,22 @@ Es un middleware ASGI puro delante de la app MCP. Para cada petición a `/mcp`:
    petición ni siquiera llega al servidor MCP (por tanto, antes de ejecutar nada). El
    401 lleva `WWW-Authenticate: Bearer resource_metadata="..."` (RFC 9728), que es lo
    que hace que un cliente sin credencial arranque el flujo de OAuth por su cuenta.
+   También vale la cabecera cuyo valor ENTERO es el token, sin `Bearer`: hay APIs que
+   documentan "un token en la cabecera Authorization" sin decir si ponen el prefijo.
+   Solo en esa cabecera: nunca en la URL ni en otra cabecera.
 2. Los tokens se comparan por hash: en la base solo vive el sha256 (migraciones 0023 y
    0026). La búsqueda es por igualdad sobre un índice único del hash, no una comparación
    de cadenas en Python, así que no hay temporización útil que medir sobre el token.
 3. Cada `tools/call` cuenta contra el tope diario de la conexión (`mcp_llamadas_por_dia`,
-   día en la zona de `zona_horaria`): pasado el tope, 429. El contador es un solo UPDATE
-   condicional, así que dos peticiones a la vez no se cuelan por encima. Las demás
-   peticiones del protocolo (initialize, tools/list, ping...) no gastan tope, pero sí
-   exigen token y sí actualizan `ultimo_uso_at`.
+   día en la zona de `zona_horaria`): pasado el tope no se ejecuta nada. El contador es
+   un solo UPDATE condicional, así que dos peticiones a la vez no se cuelan por encima.
+   Las demás peticiones del protocolo (initialize, tools/list, ping...) no gastan tope,
+   pero sí exigen token y sí actualizan `ultimo_uso_at`.
+
+   El tope se contesta DENTRO del protocolo: HTTP 200 con un resultado JSON-RPC
+   `isError: true` y una frase en inglés. Con un 429 pelado el asistente ve "el conector
+   está roto"; así ve una frase que puede repetirle a la persona. (Si la petición no
+   trae ningún id al que contestar, queda el 429.)
 4. Un token revocado o caducado deja de valer en la petición siguiente: se miran
    `revocado_at` y la caducidad en cada petición, sin caché. Por eso los tokens OAuth son
    opacos y no JWT: un JWT seguiría valiendo hasta caducar aunque lo revoquen.
@@ -62,10 +82,21 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import db, db_config, ledger, mcp_identidad
-from . import oauth
+from . import oauth, oauth_login
 from . import oauth_almacen as almacen
 
 logger = logging.getLogger(__name__)
+
+# Lo que lee la persona (o su asistente) cuando algo no pasa. Todo en inglés.
+MSG_SIN_CREDENCIAL = "Missing or malformed credential. Send 'Authorization: Bearer <token>'."
+MSG_CREDENCIAL_MALA = "This credential is unknown, expired or revoked. Connect again."
+MSG_NO_PERMITIDO = (
+    "This account is not allowed to use the Handoff MCP server. "
+    "Access is limited to an approved list of people."
+)
+MSG_NO_DISPONIBLE = "The Handoff MCP server is temporarily unavailable. Try again in a moment."
+MSG_DEMASIADO_GRANDE = "The request is too large."
+MSG_TOPE = "Daily call limit reached. Try again tomorrow."
 
 # El token que genera la migración 0023: 32 bytes en hexadecimal. Rechazar cualquier
 # otra cosa antes de tocar la base evita consultas por basura.
@@ -106,13 +137,21 @@ def token_de_cabecera(valor: str | None) -> str | None:
 
     Dos formas válidas, y por el prefijo se sabe cuál es sin consultar dos tablas: el
     hexadecimal de los tokens estáticos del panel, y `hmo_...` de un access token OAuth.
+
+    También se acepta la cabecera cuyo valor entero es el token (sin esquema). No abre
+    nada: sigue teniendo que ser exactamente un token de las dos formas conocidas, y
+    cualquier otro esquema (`Basic`, `Token`...) se sigue rechazando.
     """
     if not valor:
         return None
-    esquema, _, resto = valor.partition(" ")
-    token = resto.strip()
-    if esquema.lower() != "bearer":
-        return None
+    valor = valor.strip()
+    esquema, hay_espacio, resto = valor.partition(" ")
+    if hay_espacio:
+        if esquema.lower() != "bearer":
+            return None
+        token = resto.strip()
+    else:
+        token = valor
     if TOKEN_RE.match(token) or OAUTH_RE.match(token):
         return token
     return None
@@ -131,6 +170,21 @@ def autenticar(token: str) -> TokenMCP | None:
         (hash_token(token),),
     )
     return TokenMCP(str(fila["id"]), fila["email"], fila["sufijo"], ESTATICO) if fila else None
+
+
+def permitido(email: str) -> bool:
+    """Si esta persona puede usar el MCP ahora mismo: panel_users Y `mcp_emails` (0061).
+    Una consulta por petición, sin caché. Si la base falla, la excepción sube y la puerta
+    responde 503: nunca se deja pasar por no haber podido preguntar."""
+    return oauth_login.puede_usar_mcp(email)
+
+
+def _identificar(token: str) -> tuple[TokenMCP | None, bool]:
+    """`(dueño, permitido)` en un solo salto al pool de hilos."""
+    autenticado = autenticar(token)
+    if autenticado is None:
+        return None, False
+    return autenticado, permitido(autenticado.email)
 
 
 def _hoy() -> str:
@@ -218,9 +272,56 @@ def _rechazo(status: int, mensaje: str, error: str | None = None) -> JSONRespons
     había una credencial y no vale (RFC 6750 §3.1): si no había ninguna, no es un error
     del cliente, es el primer paso del flujo."""
     if status != 401:
+        # El 403 va sin desafío a propósito (ver la cabecera del módulo).
         return JSONResponse({"error": mensaje}, status_code=status)
     cabeceras = {"WWW-Authenticate": oauth.desafio(oauth.base_publica(), error)}
     return JSONResponse({"error": mensaje}, status_code=status, headers=cabeceras)
+
+
+def _ids_de_llamadas(cuerpo: bytes) -> tuple[bool, list[tuple[object, bool]]]:
+    """`(es_lote, [(id, es_tools_call)])` de los mensajes que esperan respuesta."""
+    try:
+        datos = json.loads(cuerpo)
+    except ValueError:
+        return False, []
+    mensajes = datos if isinstance(datos, list) else [datos]
+    ids: list[tuple[object, bool]] = []
+    for mensaje in mensajes:
+        if not isinstance(mensaje, dict) or "method" not in mensaje:
+            continue
+        id_ = mensaje.get("id")
+        # JSON-RPC: el id es texto o número; sin id es una notificación y no se contesta.
+        if isinstance(id_, bool) or not isinstance(id_, str | int | float):
+            continue
+        ids.append((id_, mensaje.get("method") == "tools/call"))
+    return isinstance(datos, list), ids
+
+
+def _respuesta_tope(cuerpo: bytes) -> JSONResponse:
+    """El tope diario, dicho dentro del protocolo para que el asistente pueda contarlo.
+
+    Nada de la petición se ejecutó (el UPDATE del tope no se aplicó). Cada `tools/call`
+    recibe un resultado de herramienta con `isError: true`, que es lo que un modelo lee
+    y repite; cualquier otra petición del mismo lote, un error JSON-RPC con la misma
+    frase. Si no hay ningún id al que contestar, queda el 429 de siempre."""
+    es_lote, ids = _ids_de_llamadas(cuerpo)
+    if not ids:
+        return _rechazo(429, MSG_TOPE)
+    respuestas = []
+    for id_, es_llamada in ids:
+        if es_llamada:
+            respuestas.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": id_,
+                    "result": {"content": [{"type": "text", "text": MSG_TOPE}], "isError": True},
+                }
+            )
+        else:
+            respuestas.append(
+                {"jsonrpc": "2.0", "id": id_, "error": {"code": -32000, "message": MSG_TOPE}}
+            )
+    return JSONResponse(respuestas if es_lote else respuestas[0], status_code=200)
 
 
 async def _leer_cuerpo(receive: Receive) -> bytes | None:
@@ -254,17 +355,28 @@ class GuardiaMCP:
         cabeceras = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
         token = token_de_cabecera(cabeceras.get("authorization"))
         if token is None:
-            await _rechazo(401, "missing or invalid token")(scope, receive, send)
+            await _rechazo(401, MSG_SIN_CREDENCIAL)(scope, receive, send)
             return
         try:
-            autenticado = await run_in_threadpool(autenticar, token)
+            autenticado, pasa = await run_in_threadpool(_identificar, token)
         except Exception as exc:  # noqa: BLE001 - nunca un 500 con detalles
+            # También cuando lo que falla es leer la lista: sin poder preguntar, no pasa.
             logger.error("mcp: fallo al autenticar: %s", type(exc).__name__)
-            await _rechazo(503, "temporarily unavailable")(scope, receive, send)
+            await _rechazo(503, MSG_NO_DISPONIBLE)(scope, receive, send)
             return
         if autenticado is None:
             logger.warning("mcp: token rechazado (desconocido, caducado o revocado)")
-            await _rechazo(401, "invalid token", "invalid_token")(scope, receive, send)
+            await _rechazo(401, MSG_CREDENCIAL_MALA, "invalid_token")(scope, receive, send)
+            return
+        if not pasa:
+            # Credencial buena, persona fuera de la lista: 403 y nada llega al servidor
+            # MCP. No se cuenta contra el tope ni se anota uso.
+            logger.warning(
+                "mcp: %s (...%s) no está en la lista de permitidos",
+                autenticado.email,
+                autenticado.sufijo,
+            )
+            await _rechazo(403, MSG_NO_PERMITIDO)(scope, receive, send)
             return
 
         cuerpo = None
@@ -272,7 +384,7 @@ class GuardiaMCP:
         if scope["method"] == "POST":
             cuerpo = await _leer_cuerpo(receive)
             if cuerpo is None:
-                await _rechazo(413, "request too large")(scope, receive, send)
+                await _rechazo(413, MSG_DEMASIADO_GRANDE)(scope, receive, send)
                 return
             llamadas, herramienta = _llamadas_a_herramientas(cuerpo)
 
@@ -280,21 +392,19 @@ class GuardiaMCP:
             resultado = await run_in_threadpool(registrar_uso, autenticado, llamadas, herramienta)
         except Exception as exc:  # noqa: BLE001
             logger.error("mcp: fallo al registrar el uso: %s", type(exc).__name__)
-            await _rechazo(503, "temporarily unavailable")(scope, receive, send)
+            await _rechazo(503, MSG_NO_DISPONIBLE)(scope, receive, send)
             return
         if resultado == REVOCADO:
-            await _rechazo(401, "invalid token", "invalid_token")(scope, receive, send)
+            await _rechazo(401, MSG_CREDENCIAL_MALA, "invalid_token")(scope, receive, send)
             return
         if resultado == TOPE:
             logger.warning(
                 "mcp: tope diario alcanzado (%s ...%s)", autenticado.email, autenticado.sufijo
             )
-            await _rechazo(429, "daily call limit reached; try again tomorrow")(
-                scope, receive, send
-            )
+            await _respuesta_tope(cuerpo or b"")(scope, receive, send)
             return
         if self.destino is None:
-            await _rechazo(503, "temporarily unavailable")(scope, receive, send)
+            await _rechazo(503, MSG_NO_DISPONIBLE)(scope, receive, send)
             return
 
         if cuerpo is not None:
