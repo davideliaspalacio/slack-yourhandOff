@@ -37,7 +37,7 @@ def rpc(metodo, params=None, id_=1):
     return {"jsonrpc": "2.0", "id": id_, "method": metodo, "params": params or {}}
 
 
-def llamada(nombre="resumen_costes", argumentos=None):
+def llamada(nombre="get_agent_status", argumentos=None):
     return rpc("tools/call", {"name": nombre, "arguments": argumentos or {}})
 
 
@@ -244,11 +244,11 @@ def test_a_valid_token_lists_exactly_the_whitelisted_tools(equipo, cliente):
 
 def test_a_valid_token_runs_a_tool(equipo, cliente):
     token = crear(ANA)
-    r = post(cliente, llamada("resumen_costes", {"dias": 7}), token)
+    r = post(cliente, llamada("get_agent_status", {"days": 7}), token)
     assert r.status_code == 200
     resultado = r.json()["result"]
     assert not resultado.get("isError")
-    assert json.loads(resultado["content"][0]["text"])["days"] == 7
+    assert json.loads(resultado["content"][0]["text"])["spend"]["window_days"] == 7
 
 
 def test_a_revoked_token_stops_working_on_the_next_request(equipo, cliente):
@@ -383,18 +383,18 @@ def test_in_a_capped_batch_the_other_requests_get_a_json_rpc_error(equipo, clien
 def test_use_is_recorded_once_per_token_and_day_without_the_token(equipo, cliente):
     token = crear(ANA, "Claude de Ana")
     for _ in range(3):
-        assert post(cliente, llamada("resumen_costes"), token).status_code == 200
+        assert post(cliente, llamada("get_agent_status"), token).status_code == 200
     filas = db.fetch_all("select action, payload, prospect_id from agent_actions")
     assert len(filas) == 1
     assert filas[0]["action"] == "mcp_sesion"
     assert filas[0]["payload"] == {
         "email": ANA,
         "sufijo": token[-4:],
-        "herramienta": "resumen_costes",
+        "herramienta": "get_agent_status",
     }
     # Al día siguiente, otra sesión.
     db.execute("update mcp_tokens set dia_uso = dia_uso - 1")
-    assert post(cliente, llamada("estado_sistema"), token).status_code == 200
+    assert post(cliente, llamada("list_channels"), token).status_code == 200
     assert db.fetch_one("select count(*) as n from agent_actions")["n"] == 2
 
 

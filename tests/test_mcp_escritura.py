@@ -142,8 +142,8 @@ async def test_without_identity_the_server_reports_an_error_not_a_change(gente, 
 
 
 def test_reads_do_not_need_an_identity(gente):
-    assert mcp_remoto.persona_ver("U1")["persona"]["slack_user_id"] == "U1"
-    assert mcp_remoto.personas_buscar()["total"] == 2
+    assert mcp_remoto.get_person("U1")["person"]["slack_user_id"] == "U1"
+    assert mcp_remoto.find_people()["total"] == 2
 
 
 # --- 2. un correo fuera de panel_users ---
@@ -759,9 +759,9 @@ def test_the_n_plus_one_write_fails_and_reads_keep_working(gente, como_ana, rest
     assert estado_de("U1") == "contactado"
     assert len(auditoria()) == 3
     # La lectura sigue funcionando.
-    assert mcp_remoto.persona_ver("U1")["persona"]["estado"] == "contactado"
-    assert mcp_remoto.personas_buscar()["total"] == 2
-    assert mcp_remoto.estado_sistema()["kill_switch"] is False
+    assert mcp_remoto.get_person("U1")["person"]["status"] == "contacted"
+    assert mcp_remoto.find_people()["total"] == 2
+    assert mcp_remoto.get_agent_status()["emergency_stop_active"] is False
 
 
 def test_the_write_cap_is_per_person_not_per_token_or_global(gente, como_ana, restore_config):
@@ -893,7 +893,7 @@ def test_a_valid_token_whose_owner_left_the_panel_can_neither_write_nor_read(
     )
     assert r.status_code == 403
     assert estado_de("U1") == "nuevo" and auditoria() == []
-    assert post(cliente, llamada("resumen_costes"), token).status_code == 403
+    assert post(cliente, llamada("get_agent_status"), token).status_code == 403
 
 
 def test_the_http_error_for_a_cap_is_a_tool_error_not_a_429(equipo, gente, cliente, restore_config):
@@ -909,7 +909,7 @@ def test_the_http_error_for_a_cap_is_a_tool_error_not_a_429(equipo, gente, clien
     assert r.status_code == 200 and r.json()["result"]["isError"] is True
     assert "daily write limit reached" in r.json()["result"]["content"][0]["text"]
     # Y la lectura sigue, con el mismo token.
-    ok = post(cliente, llamada("persona_ver", {"id_o_slack_user_id": "U1"}), token)
+    ok = post(cliente, llamada("get_person", {"person": "U1"}), token)
     assert ok.status_code == 200 and not ok.json()["result"].get("isError")
 
 
@@ -1130,7 +1130,7 @@ def test_the_channel_tools_respect_the_daily_write_cap(canales_vigilados, como_a
     assert _huella() == antes
     assert vigilados() == ["C0ABC123", "C0DEF456"]
     # La lectura sigue: los canales se pueden consultar aunque no se puedan cambiar.
-    assert [c["canal"] for c in mcp_remoto.canales_listar()["canales"]] == [
+    assert [c["channel_id"] for c in mcp_remoto.list_channels()["channels"]] == [
         "C0ABC123",
         "C0DEF456",
     ]
