@@ -36,7 +36,10 @@
 -- avisos `de_dms` ni marca conversaciones, su pausa no los pospone, y su contacto y su
 -- nota no se cuelgan nunca de una fila `de_dms`. Marcar a alguien como contactado o
 -- descartarlo sí cierra TODOS sus avisos, como hace el botón: la persona ya está
--- atendida; lo que se le cuenta a quien llama son solo los que puede ver.
+-- atendida; lo que se le cuenta a quien llama son solo los que puede ver. Y lo que se
+-- le cuenta incluye el `cambio` y la fila del contacto: para quien no ve DMs, cerrar un
+-- aviso `de_dms` no es "un contacto nuevo" (`v_vistos`), así que la respuesta y lo que
+-- queda apuntado son los mismos que si ese aviso no existiera.
 --
 -- Quién puede ejecutarlas: como las de 0024, reciben el correo como argumento, así que
 -- se les quita el execute a public, anon y authenticated. Las llama el servicio web con
@@ -121,6 +124,7 @@ declare
     v_estado    public.prospect_state;
     v_cierre    jsonb;
     v_cerrados  integer;
+    v_vistos    integer;
     v_ancla     jsonb;
     v_canal     text;
     v_ts        text;
@@ -178,6 +182,8 @@ begin
         v_cierre := public._mcp_cerrar_avisos(p_prospect, 'contactado', true);
     end if;
     v_cerrados := (v_cierre ->> 'total')::int;
+    -- Los que quien llama puede ver: de ellos depende todo lo que se le devuelve.
+    v_vistos := case when v_ve then v_cerrados else (v_cierre ->> 'visibles')::int end;
 
     -- El ledger, como el botón; solo si de verdad pasó algo, para que repetir la misma
     -- petición no mueva la fecha del último contacto. Si se cerró algo que salía de un
@@ -193,8 +199,8 @@ begin
 
     -- La fila del contacto. Hace falta si hay un contacto nuevo que apuntar, o un
     -- resultado o una nota que guardar; si no, no se crea nada.
-    v_contacto := v_estado is distinct from v_anterior or v_cerrados > 0;
-    if v_cerrados = 0 then
+    v_contacto := v_estado is distinct from v_anterior or v_vistos > 0;
+    if v_vistos = 0 then
         -- Sin aviso que cerrar se sigue con el contacto que ya había: el último si la
         -- persona ya estaba así (es el mismo contacto, y su resultado final no se pisa),
         -- o el último que sigue sin resultado final.

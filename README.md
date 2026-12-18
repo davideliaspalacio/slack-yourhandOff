@@ -95,6 +95,10 @@ respuestas, errores y la página de entrada.
   `update_research_info`, `research_person_again`, `set_person_status`,
   `set_channel_watch` y `log_event_meeting`. Cada cambio queda firmado con el correo de
   quien lo pidió y hay un tope diario.
+  Para cambiar a alguien hace falta su nombre completo (o una palabra entera de él):
+  un trozo de palabra o solo la empresa devuelven la candidata para confirmar. Deshacer
+  con `set_person_status` cambia solo el estado: no reabre avisos ni quita el contacto
+  apuntado, y la respuesta lo dice.
 - **Lo que no hace nunca:** enviar un mensaje o publicar en ningún Slack, borrar, tocar
   los topes de gasto o la parada de emergencia, ni cambiar ajustes (eso es Settings).
 - **Mensajes directos:** lo que sale de los DMs solo lo ven los correos de

@@ -675,9 +675,12 @@ def test_the_owner_losing_panel_access_stops_writes_at_once(gente):
 
 def test_the_person_can_be_given_by_id_slack_id_name_or_company(gente, como_ana):
     ada = str(gente["ada"]["id"])
-    for referencia in (ada, "U1", "  U1 ", "ada ruiz", "Ada", "acme"):
+    for referencia in (ada, "U1", "  U1 ", "ada ruiz", "Ada", "ruiz"):
         r = mcp_escritura.research_person_again(referencia)
         assert r["ok"] is True and r["person"]["person_id"] == ada, referencia
+    # La empresa sola no basta para cambiar a nadie: devuelve a quién se refiere.
+    r = mcp_escritura.research_person_again("acme")
+    assert r["ok"] is False and [c["person_id"] for c in r["candidates"]] == [ada]
 
 
 def test_an_exact_full_name_wins_over_partial_matches(gente, como_ana):
@@ -1547,9 +1550,9 @@ def test_a_note_needs_a_contact_on_record(gente, como_ana):
     antes = huella()
     with pytest.raises(ToolError) as error:
         mcp_escritura.add_note("U1", "wants two reps")
-    assert str(error.value) == (
-        "No contact is on record for this person yet. Use mark_contacted, which also "
-        "accepts a note."
+    assert str(error.value).startswith(
+        "No contact is on record for this person yet, so there is nothing to attach the "
+        "note to; nothing was saved."
     )
     assert huella() == antes
 
@@ -1683,8 +1686,8 @@ def test_nothing_to_change_is_an_error_and_queues_nothing(gente, como_ana):
 @pytest.mark.parametrize(
     ("campo", "valor_malo", "mensaje"),
     [
-        ("website", "not a domain", "invalid domain"),
-        ("website", "ftp//x", "invalid domain"),
+        ("website", "not a domain", "invalid website"),
+        ("website", "ftp//x", "invalid website"),
         ("links", "javascript:alert(1)", "invalid link"),
         ("links", "https://x.com/" + "a" * 500, "invalid link"),
         ("links", " ".join(f"https://x.com/{i}" for i in range(11)), "too many links"),
@@ -2650,3 +2653,245 @@ def test_the_identity_never_holds_the_token(equipo, cliente):
     assert identidad == (ANA, token[-4:])
     assert token not in json.dumps(identidad)
     assert all(len(x) < 40 for x in identidad)
+
+
+# ---------------------------------------------------------------------------------
+# 16. Lo que encontró la revisión: de seguridad y de quien lo usó a ciegas
+# ---------------------------------------------------------------------------------
+
+
+def test_mark_contacted_answers_the_same_with_or_without_a_hidden_dm_alert(equipo, como_bea):
+    """Dos personas ya contactadas; una tiene abierto un aviso nacido de un DM. Para quien
+    no ve DMs las dos respuestas son idénticas y ninguna deja una fila de contacto."""
+    con = persona("U7", "Con Aviso", estado="contactado")
+    sin = persona("U8", "Sin Aviso", estado="contactado")
+    oculto = rojo(con, canal=DMS, tipo="responder", de_dms=True)
+    respuestas = [mcp_escritura.mark_contacted(p) for p in (con, sin)]
+    for r in respuestas:
+        r.pop("person")
+    assert respuestas[0] == respuestas[1]
+    assert respuestas[0]["changed"] is False and respuestas[0]["red_alerts_closed"] == 0
+    assert contactos(con) == [] and contactos(sin) == []
+    # La persona queda atendida igual: su aviso se cierra, como con el botón.
+    assert aviso(oculto)["estado"] == "atendido"
+
+
+def test_a_hidden_dm_alert_does_not_change_which_contact_gets_the_outcome(equipo, como_bea):
+    """Con un contacto ya apuntado, el resultado va a ese contacto haya o no un aviso de
+    DMs que cerrar: la respuesta y las filas son las mismas."""
+    respuestas, filas = [], []
+    for usuario, con_aviso in (("U7", True), ("U8", False)):
+        pid = persona(usuario, f"Persona {usuario}", estado="contactado")
+        db.execute(
+            "insert into resultados_contacto (prospect_id, channel_id, message_ts, estado) "
+            "values (%s, %s, %s, 'publicado')",
+            (pid, PRINCIPAL, f"17000000{usuario[1:]}.000100"),
+        )
+        if con_aviso:
+            rojo(pid, canal=DMS, tipo="responder", de_dms=True)
+        r = mcp_escritura.mark_contacted(pid, outcome="call_booked")
+        r.pop("person")
+        respuestas.append(r)
+        filas.append([(f["resultado"], f["de_dms"], f["estado"]) for f in contactos(pid)])
+    assert respuestas[0] == respuestas[1] and respuestas[0]["outcome_changed"] is True
+    assert filas[0] == filas[1] == [("llamada_agendada", False, "publicado")]
+
+
+def test_undoing_a_contacted_mark_says_what_it_does_not_undo(equipo, como_ana):
+    pid = persona("U7", "Sarah Chen")
+    rojo(pid)
+    mcp_escritura.mark_contacted("Sarah Chen", outcome="call_booked", note="We booked a call")
+    r = mcp_escritura.set_person_status("Sarah Chen", "researched")
+    assert r["changed"] is True and r["status"] == "researched"
+    assert r["red_alerts_still_closed"] == 1
+    assert r["contact_still_on_record"] == {
+        "outcome": "call_booked",
+        "has_note": True,
+        "crm_sync": "pending",
+    }
+    assert r["summary"] == (
+        "Status changed from contacted to researched. This does not reopen the 1 red alert "
+        "that was closed, and the contact on record (outcome: call booked, with a note) "
+        "stays and will still be copied to HubSpot."
+    )
+    en_ingles(r)
+    # Sin nada que arrastrar la respuesta es la corta de siempre.
+    otra = persona("U8", "Tom Baker", estado="contactado")
+    r = mcp_escritura.set_person_status(otra, "researched")
+    assert r["summary"] == "Status changed from contacted to researched."
+    assert r["red_alerts_still_closed"] == 0 and r["contact_still_on_record"] is None
+    assert "does not reopen" in mcp_escritura.set_person_status.__doc__
+
+
+def test_the_undo_report_hides_what_came_from_direct_messages(equipo):
+    pid = persona("U7", "Dora Dm")
+    rojo(pid, canal=DMS, tipo="responder", de_dms=True)
+    with mcp_identidad.como(ANA, SUFIJO):
+        mcp_escritura.mark_contacted(pid, outcome="waiting_on_reply")
+    with mcp_identidad.como(BEA, SUFIJO):
+        r = mcp_escritura.set_person_status(pid, "researched")
+    assert r["red_alerts_still_closed"] == 0 and r["contact_still_on_record"] is None
+    assert r["summary"] == "Status changed from contacted to researched."
+
+
+@pytest.mark.parametrize(
+    "herramienta, referencia",
+    [("discard_person", "Ria"), ("mark_contacted", "Kite"), ("snooze_alert", "ope")],
+)
+def test_a_partial_match_never_changes_anyone(equipo, como_ana, herramienta, referencia):
+    """Un trozo de palabra, o solo la empresa, no basta para cambiar a una persona."""
+    pid = db.fetch_one(
+        "insert into prospects (slack_user_id, full_name, company_name, state) "
+        "values ('U7', 'Maria Lopez', 'Kite Labs', 'investigado') returning id::text as id"
+    )["id"]
+    abierto = rojo(pid)
+    antes = huella()
+    r = llamar(herramienta, {"person": referencia})
+    assert r["ok"] is False and r["changed"] is False and r["found"] is False
+    assert [c["person_id"] for c in r["candidates"]] == [pid]
+    assert r["summary"].startswith("1 person only partly matches that name")
+    assert "person_id" in r["summary"]
+    assert huella() == antes and aviso(abierto)["estado"] == "abierto"
+
+
+@pytest.mark.parametrize("referencia", ["Maria", "maria lopez", "Lopez", "U7"])
+def test_a_whole_word_of_the_name_is_enough_to_change(equipo, como_ana, referencia):
+    persona("U7", "Maria Lopez")
+    r = mcp_escritura.discard_person(referencia)
+    assert r["ok"] is True and r["status"] == "discarded"
+
+
+def test_reads_still_accept_a_partial_name(equipo, como_ana):
+    persona("U7", "Maria Lopez")
+    assert mcp_remoto.get_person("Ria")["found"] is True
+
+
+def test_an_alert_can_be_snoozed_by_its_alert_id(equipo, como_ana):
+    pid = persona("U7", "Sarah Chen")
+    abierto = rojo(pid)
+    r = mcp_escritura.snooze_alert(abierto, hours=2)
+    assert r["ok"] is True and r["changed"] is True and r["alerts_snoozed"] == 1
+    assert r["person"]["person_id"] == pid
+    assert aviso(abierto)["pospuesto_hasta"] is not None
+    assert "alert_id" in mcp_escritura.snooze_alert.__doc__
+
+
+def test_an_alert_id_from_direct_messages_is_nobody_for_other_callers(equipo, como_bea):
+    pid = persona("U7", "Dora Dm")
+    oculto = rojo(pid, canal=DMS, tipo="responder", de_dms=True)
+    r = mcp_escritura.snooze_alert(oculto)
+    desconocido = mcp_escritura.snooze_alert("00000000-0000-0000-0000-000000000000")
+    assert r == desconocido and r["found"] is False
+    assert aviso(oculto)["pospuesto_hasta"] is None
+
+
+def test_stopping_the_last_channel_says_nothing_is_read(canales_vigilados, como_ana, monkeypatch):
+    monkeypatch.delenv("SLACK_CHANNEL_IDS", raising=False)
+    ajuste("slack_channel_ids", ["C0DEF456"])
+    r = mcp_escritura.set_channel_watch("founders-general", False)
+    assert r["watched_count"] == 0
+    assert r["notes"] == ["No channel is watched now: the agent reads nothing until one is added."]
+
+
+@pytest.mark.parametrize("referencia", ["the hiring channel", "#hiring channel", "Hiring"])
+def test_a_channel_said_in_a_sentence_is_understood(canales_vigilados, como_ana, referencia):
+    r = mcp_escritura.set_channel_watch(referencia, True)
+    assert r["changed"] is True and r["channel"]["channel_id"] == "C0XYZ789"
+
+
+def test_an_event_said_in_a_sentence_is_understood(evento, como_ana):
+    r = mcp_escritura.log_event_meeting("the retreat", "Ada Ruiz")
+    assert r["ok"] is True and r["event"]["event_id"] == evento["Cap Cana retreat"]
+    r = mcp_escritura.log_event_meeting("the Miami dinner event", "Bob Stone")
+    assert r["ok"] is True and r["event"]["event_id"] == evento["Miami dinner"]
+    # Lo que no casa con ninguna no se adivina.
+    r = mcp_escritura.log_event_meeting("the Austin summit", "Ada Ruiz")
+    assert r["ok"] is False and len(r["events"]) == 2
+
+
+async def test_a_missing_or_mistyped_write_argument_is_explained_without_internals(gente, como_ana):
+    with pytest.raises(ToolError) as falta:
+        await mcp_remoto.mcp.call_tool("mark_contacted", {})
+    with pytest.raises(ToolError) as tipo:
+        await mcp_remoto.mcp.call_tool("snooze_alert", {"person": "U1", "hours": "two"})
+    assert "Missing required argument 'person'" in str(falta.value)
+    assert "Invalid value for 'hours'" in str(tipo.value) and "1 to 72" in str(tipo.value)
+    for error in (falta, tipo):
+        texto = str(error.value)
+        assert "pydantic" not in texto and "Arguments" not in texto and "http" not in texto
+        assert "input_value" not in texto
+    assert auditoria() == []
+
+
+def test_the_next_step_after_a_refused_research_says_how_to_get_there(gente, como_ana):
+    db.execute("update prospects set state = 'descartado' where slack_user_id = 'U1'")
+    r = mcp_escritura.research_person_again("U1")
+    assert r["research"] == "not_queued_discarded"
+    assert r["next_steps"] == [
+        "set_person_status with status='researched' first, then research_person_again."
+    ]
+    db.execute("update prospects set state = 'investigado' where slack_user_id = 'U1'")
+    r = mcp_escritura.research_person_again("U1")
+    assert r["next_steps"] == ["get_person in a few minutes to read the new dossier."]
+    r = mcp_escritura.update_research_info("U2", company="Stone Inc")
+    assert r["next_steps"] == ["get_person in a few minutes to read the new dossier."]
+    db.execute("update prospects set state = 'descartado' where slack_user_id = 'U2'")
+    r = mcp_escritura.update_research_info("U2", company="Stone LLC")
+    assert r["research"] == "not_queued_discarded"
+    assert r["next_steps"] == [
+        "set_person_status with status='researched' first, then research_person_again."
+    ]
+
+
+def test_a_link_without_a_scheme_is_stored_as_https(gente, como_ana):
+    r = mcp_escritura.update_research_info(
+        "U1", links="https://ledgerly.com/team, linkedin.com/in/tombaker"
+    )
+    assert r["ok"] is True and len(r["stored"]["links"]) == 2
+    guardados = db.fetch_one("select research_links from prospects where slack_user_id = 'U1'")
+    assert guardados["research_links"] == [
+        "https://ledgerly.com/team",
+        "https://linkedin.com/in/tombaker",
+    ]
+
+
+def test_a_bad_link_or_website_says_what_is_expected_and_that_nothing_changed(gente, como_ana):
+    with pytest.raises(ToolError) as enlace:
+        mcp_escritura.update_research_info("U1", links="not a link")
+    assert "links must be web addresses" in str(enlace.value)
+    assert "nothing was changed" in str(enlace.value)
+    with pytest.raises(ToolError) as web:
+        mcp_escritura.update_research_info("U1", website="not a site")
+    assert str(web.value).startswith("invalid website")
+    assert "domain" not in str(web.value).split(":")[0]
+    assert "acme.com" in str(web.value) and "nothing was changed" in str(web.value)
+    assert auditoria() == [] and cola() == []
+
+
+@pytest.mark.parametrize("campo", ["company", "website", "links", "notes"])
+def test_clearing_an_empty_field_changes_nothing_and_queues_nothing(gente, como_ana, campo):
+    antes = huella()
+    r = mcp_escritura.update_research_info("U1", clear=campo)
+    assert r["ok"] is True and r["changed"] is False and r["research"] == "not_queued"
+    assert r["summary"] == f"The stored {campo} was already empty; nothing changed."
+    assert huella() == antes and cola() == []
+
+
+def test_the_descriptions_say_which_of_two_similar_tools_to_use():
+    descartar = mcp_escritura.discard_person.__doc__
+    contactar = mcp_escritura.mark_contacted.__doc__
+    nota = mcp_escritura.add_note.__doc__
+    assert "when nobody reached out" in descartar and "outcome='not_a_fit'" in descartar
+    assert "discard_person" in contactar
+    assert "not a reminder and not research input" in nota
+    assert "update_research_info" in nota and "log_event_meeting" in nota
+    for texto in (descartar, contactar, nota, mcp_escritura.set_person_status.__doc__):
+        assert texto.isascii() and "\n" not in texto
+
+
+def test_a_note_without_a_contact_warns_that_mark_contacted_changes_the_status(gente, como_ana):
+    with pytest.raises(ToolError) as error:
+        mcp_escritura.add_note("U1", "prefers email")
+    assert "mark_contacted" in str(error.value)
+    assert "changes their status to contacted" in str(error.value)
+    assert auditoria() == []

@@ -170,6 +170,7 @@ one. All of these only read.
 | Ask | Tool |
 |---|---|
 | "What have people asked for this week?" | `list_signals` |
+| "What did \<person\> ask for?" | `list_signals` (with the person) or `get_person` |
 | "Who is hiring this week?" | `list_hiring_companies` |
 
 **Results and events**
@@ -189,6 +190,23 @@ one. All of these only read.
 A note on introductions: the list shows people you have not answered in the thread. An
 emoji reaction also counts as a greeting, and the agent cannot see reactions from here,
 so someone you greeted with an emoji may still appear.
+
+Also good to know when reading:
+
+- **The attention list shows a person once per reason.** Someone waiting for a reply who
+  also has a red alert for it appears as the red alert only. Each item says why it is
+  open in plain words and, when the person asked for something, what they asked. The
+  summary says how many people are behind the items.
+- **Only messages where the agent detected a need are kept**, as a short quote. The rest
+  of what someone wrote in the Founders Club is not available here: ask "what did
+  \<person\> ask for", not "show me everything \<person\> said".
+- **"Healthy" means the agent checked in recently.** `get_agent_status` reports a problem
+  when the Slack reader has been silent for too long or when no channel is being
+  watched, and says "status unknown" when the reader has not reported yet.
+- **The scoreboard compares with the whole week before**, as it stands now, so "this
+  week" and "last week" always agree about the same week.
+- **An event attendee marked `has_record: false`** has not been researched yet. The
+  shortlist shows what the event list knows; there is no full record to open.
 
 ## 5. What it can change
 
@@ -225,15 +243,28 @@ Good to know:
   researched.
 - **Nothing is deleted.** A discarded person stays in the database, and
   `set_person_status` brings them back.
+- **"Undo that" changes the status only.** `set_person_status` puts the person back to
+  researched, but it does not reopen the red alerts that were closed and it does not
+  remove the contact, its outcome or its note, which are still copied to HubSpot. The
+  answer says what was left in place.
 - **`mark_contacted` with "not a fit"** discards the person, like the **Not a fit**
-  button.
-- **`snooze_alert`** pauses the reminders only. The alert stays open and still shows in
-  the attention list.
-- **`add_note`** replaces the previous note of that contact. It needs a contact on
-  record; if there is none, say "mark as contacted" with the note instead.
+  button, and records a contact with that outcome for HubSpot. If nobody talked to the
+  person, say "discard" instead: `discard_person` leaves no contact.
+- **`snooze_alert`** pauses the reminders only. The alert stays open and shows in the
+  attention list as snoozed, at the lowest priority, until the pause ends. It snoozes
+  every open red alert of that person.
+- **`add_note`** is a note about a contact that already happened. It replaces the
+  previous note of that contact and needs a contact on record. If there is none, it
+  fails: "mark as contacted" with the note works, but it also changes the person's
+  status to contacted, so say it only if you did reach out. For something the research
+  should know, say "add to the research notes" (`update_research_info`); for a
+  conversation at an event, `log_event_meeting`.
 - **`update_research_info`** changes only what you mention. Links are added to the ones
-  already stored (10 at most). Notes replace the previous notes.
-- **`set_channel_watch`** only changes what the agent reads. The agent never joins a
+  already stored (10 at most; "https://" is added when missing). Notes replace the
+  previous notes. Clearing a field that is already empty changes nothing and does not
+  start a research.
+- **`set_channel_watch`** only changes what the agent reads. If you stop the last channel,
+  the answer warns that nothing is being read. The agent never joins a
   channel, so the reader account must already be a member. The manual list holds 20
   channels at most, and the channel where the agent posts its own cards can never be
   watched.
@@ -271,10 +302,15 @@ Good to know:
 ## 8. Names and ambiguity
 
 - **Just say the name.** "Tell me about Ada Ruiz" or "the founder of Acme" is enough. No
-  ids are needed.
+  ids are needed. For questions, part of the name or the company name works.
 - **If several people match, your assistant asks which one.** The tool returns the
   candidates instead of guessing, and nothing is changed until you choose.
-- The same happens with events ("the Miami dinner") and channels ("#founders-general").
+- **To change someone, say their full name** (a whole word of it, like the first name,
+  is enough when only one person has it). A piece of a word or just the company never
+  changes anyone: the tool returns the person it found and your assistant confirms
+  with you first.
+- The same happens with events ("the Miami dinner") and channels ("#founders-general",
+  or "the hiring channel").
 - If nobody matches, the assistant says so. Try a different spelling or the company
   name.
 

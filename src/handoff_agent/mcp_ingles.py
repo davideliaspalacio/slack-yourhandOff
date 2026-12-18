@@ -73,6 +73,54 @@ def fence_json(valor: object, origen: str) -> str | None:
     return fence(json.dumps(valor, ensure_ascii=False, indent=2, default=str), origen)
 
 
+# Un nombre de canal de Slack: letras, números, guiones, guiones bajos y puntos, con su
+# `#` delante o sin él. Viene de un Slack ajeno y es lo único de allí que sale sin
+# delimitar (un nombre corto dentro de una frase), así que lo que no tenga exactamente
+# esa forma -- espacios, signos, más de 80 caracteres -- no se enseña.
+_NOMBRE_DE_CANAL = re.compile(r"^#?[\w.-]{1,80}$")
+
+
+def nombre_de_canal(etiqueta: object) -> str | None:
+    """La etiqueta de un canal (`#founders-general`) si tiene forma de nombre de canal;
+    None si no la tiene o no hay."""
+    texto = etiqueta if isinstance(etiqueta, str) else ""
+    return texto if _NOMBRE_DE_CANAL.match(texto) else None
+
+
+# Lo que alguien dice alrededor de un nombre cuando habla: "the retreat", "the hiring
+# channel". No forma parte del nombre.
+_ARTICULOS = frozenset({"the", "a", "an"})
+
+
+def sin_relleno(texto: object, relleno: tuple[str, ...] = ()) -> str:
+    """El texto sin `#`, sin artículos y sin las palabras genéricas de `relleno`
+    ("channel", "event"). Si no queda nada, el texto tal cual."""
+    bruto = texto.strip() if isinstance(texto, str) else ""
+    fuera = _ARTICULOS | {r.lower() for r in relleno}
+    palabras = [p for p in bruto.replace("#", " ").split() if p.lower() not in fuera]
+    return " ".join(palabras) or bruto
+
+
+def elegir_por_nombre(filas: list[dict], referencia: str, relleno: tuple[str, ...]) -> list[dict]:
+    """Las filas cuyo `nombre` casa con lo que alguien dijo: el nombre exacto si lo hay;
+    si no, las que contienen la frase; si no, las que tienen todas sus palabras."""
+    buscado = sin_relleno(referencia, relleno).lower()
+    if not buscado:
+        return []
+    exactas = [f for f in filas if (f["nombre"] or "").strip().lower() == buscado]
+    if exactas:
+        return exactas
+    contienen = [f for f in filas if buscado in (f["nombre"] or "").lower()]
+    if contienen:
+        return contienen
+    palabras = set(re.findall(r"\w+", buscado))
+    return [
+        f
+        for f in filas
+        if palabras and palabras <= set(re.findall(r"\w+", (f["nombre"] or "").lower()))
+    ]
+
+
 # ---------------------------------------------------------------------------------
 # Tablas: español (la base) -> inglés (el MCP). Un test comprueba que cada constante
 # de origen tiene su traducción.
@@ -423,6 +471,9 @@ class Persona:
     estado: Literal["encontrada", "ambigua", "ninguna"]
     fila: dict | None = None
     candidatas: list[dict] = field(default_factory=list)
+    # Una sola candidata que solo casa a medias (un trozo del nombre, o la empresa): no
+    # basta para cambiar nada, hay que confirmarla.
+    parcial: bool = False
 
 
 def _comodines(texto: str) -> str:
@@ -431,13 +482,30 @@ def _comodines(texto: str) -> str:
     return f"%{escapado}%"
 
 
-def resolver_persona(cur, referencia: str, *, bloquear: bool = False) -> Persona:
+def _palabra_completa(texto: str, nombre: object) -> bool:
+    """Si `texto` está en el nombre como palabras enteras: "John" en "John Doe", pero no
+    "Ria" en "Maria"."""
+    patron = rf"(?<!\w){re.escape(texto)}(?!\w)"
+    return bool(re.search(patron, nombre if isinstance(nombre, str) else "", re.IGNORECASE))
+
+
+_POSESIVO = re.compile(r"^(.+?)['\u2019]s\s+\S")
+
+
+def resolver_persona(
+    cur, referencia: str, *, bloquear: bool = False, estricta: bool = False
+) -> Persona:
     """La persona a la que apunta `referencia`: su id (uuid), su id de Slack o parte de
     su nombre o de su empresa, sin distinguir mayúsculas.
 
     Un nombre completo exacto gana a las coincidencias parciales; una sola parcial vale;
     varias son `ambigua` con hasta `MAX_CANDIDATAS`; ninguna, `ninguna`. Con `bloquear`
-    la fila encontrada se lee `for update` (para las escrituras)."""
+    la fila encontrada se lee `for update`.
+
+    Con `estricta` (las escrituras) una sola coincidencia parcial NO vale: solo el id,
+    el id de Slack, el nombre completo o palabras enteras del nombre. Un trozo de
+    palabra ("Ria" por Maria) o la empresa devuelven esa candidata como `ambigua` y
+    `parcial`, para que el asistente confirme antes de cambiar a nadie."""
     texto = (referencia or "").strip()
     if not texto:
         return Persona("ninguna")
@@ -479,9 +547,15 @@ def resolver_persona(cur, referencia: str, *, bloquear: bool = False) -> Persona
     exactas = [f for f in filas if (f["full_name"] or "").strip().lower() == texto.lower()]
     elegidas = exactas or filas
     if not elegidas:
+        # "Acme's founder": al leer, se prueba con lo que va antes del posesivo.
+        posesivo = None if estricta else _POSESIVO.match(texto)
+        if posesivo:
+            return resolver_persona(cur, posesivo.group(1), bloquear=bloquear)
         return Persona("ninguna")
     if len(elegidas) > 1:
         return Persona("ambigua", None, elegidas[:MAX_CANDIDATAS])
+    if estricta and not exactas and not _palabra_completa(texto, elegidas[0]["full_name"]):
+        return Persona("ambigua", None, elegidas, parcial=True)
     return por("id", str(elegidas[0]["id"])) if bloquear else Persona("encontrada", elegidas[0])
 
 
@@ -512,9 +586,18 @@ def sin_persona(resuelta: Persona, *, escritura: bool = False) -> dict:
             campos["candidates"].append(
                 {**breve, "last_activity_ago": hace(f.get("updated_at")), "panel_url": enlace}
             )
-        return respuesta(
+        resumen = (
             f"{len(resuelta.candidatas)} people match that name. Ask which one is meant, "
-            "then call again with the person_id.",
+            "then call again with the person_id."
+        )
+        if resuelta.parcial:
+            resumen = (
+                "1 person only partly matches that name (part of a word, or the company), "
+                "so nothing was changed. Confirm with the person that this is who they "
+                "mean, then call again with the person_id."
+            )
+        return respuesta(
+            resumen,
             campos,
             ["Call the same tool again with person set to one person_id."],
         )
