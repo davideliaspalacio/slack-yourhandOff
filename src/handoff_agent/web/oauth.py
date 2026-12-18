@@ -1,9 +1,10 @@
-"""Servidor de autorización OAuth 2.1 para el MCP remoto: conectar Claude sin llaves.
+"""Servidor de autorización OAuth 2.1 para el MCP remoto: conectar un asistente sin llaves.
 
-QUÉ RESUELVE. Hasta ahora, conectar Claude al MCP era entrar al panel, crear un token
-(migración 0023), copiarlo y pegarlo en un JSON. Con esto, en Claude: *Add custom
-connector* → pegar la URL → *Connect* → entrar con el correo y la contraseña del panel.
-Los tokens estáticos siguen funcionando igual (la puerta acepta los dos tipos).
+QUÉ RESUELVE. Hasta ahora, conectar un asistente al MCP era entrar al panel, crear un
+token (migración 0023), copiarlo y pegarlo en un JSON. Con esto, en Claude, ChatGPT,
+Grok o cualquier cliente MCP: añadir un conector → pegar la URL → entrar con el correo y
+la contraseña del panel. Los tokens estáticos siguen funcionando igual (la puerta acepta
+los dos tipos).
 
 QUÉ IMPLEMENTA, Y DE DÓNDE SALE CADA PIEZA. La especificación de autorización de MCP
 (revisión vigente 2026-07-28, consultada el 2026-10-13), que es un subconjunto de:
@@ -27,7 +28,28 @@ QUÉ IMPLEMENTA, Y DE DÓNDE SALE CADA PIEZA. La especificación de autorizació
 * RFC 6750: el 401/403 del recurso y el formato del desafío.
 
 QUIÉN DECIDE QUE ALGUIEN ENTRA: Supabase Auth, el mismo sitio que el panel, más estar en
-`panel_users` (ver `oauth_login.py`). Este servidor no guarda contraseñas.
+`panel_users` Y en la lista `mcp_emails` (migración 0061; ver `oauth_login.py`). Se
+comprueba al entrar, al canjear el código y en cada renovación, además de en cada
+petición a `/mcp` (`mcp_auth.py`). Este servidor no guarda contraseñas.
+
+TOLERANCIAS CON CLIENTES QUE NO SON CLAUDE, y por qué ninguna afloja lo de arriba:
+
+* Un cliente que al registrarse pide `client_secret_post` o `client_secret_basic` queda
+  registrado como público y se le contesta `none`, sin secreto (RFC 7591 §3.2.1 deja al
+  servidor sustituir metadatos). Sigue sin haber secretos: lo que protege el canje es
+  PKCE.
+* Un `redirect_uri` de loopback (`http` en `localhost`, `127.0.0.1` o `[::1]`) se compara
+  sin el puerto (RFC 8252 §7.3): una app de escritorio abre un puerto distinto cada vez.
+  Todo lo demás sigue siendo comparación exacta, y el código queda ligado a la URI
+  exacta que se usó, porque `/oauth/token` la compara con la guardada.
+* Los scopes que no conocemos (`openid`, `offline_access`...) se ignoran en vez de ser
+  un error: se concede `mcp`, que es el único que hay, y la respuesta del token dice
+  cuál se concedió (RFC 6749 §3.3).
+
+Lo que NO se ha abierto: esquemas propios sin punto (`cursor://`, `vscode://`). La regla
+del punto (RFC 8252 §7.1) es la que deja fuera `javascript:`, `data:` y compañía sin
+tener que mantener una lista negra, y un esquema sin punto lo puede reclamar cualquier
+otra app del equipo de la persona.
 
 QUÉ NO HAY, A PROPÓSITO: ni consentimiento con casillas (el único scope es `mcp`: lo que
 la persona ya puede hacer en el panel, ni más ni menos), ni client_secret (un cliente de
@@ -58,7 +80,7 @@ import logging
 import re
 import secrets
 import uuid
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import SplitResult, urlencode, urlsplit
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -91,7 +113,14 @@ PKCE_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 # Esquema de URI (RFC 3986 §3.1).
 ESQUEMA_RE = re.compile(r"^[a-z][a-z0-9+.\-]*$")
 # Un redirect_uri de loopback para apps de escritorio (RFC 8252 §7.3).
-HOSTS_LOOPBACK = {"localhost", "127.0.0.1", "[::1]"}
+# `urlsplit(...).hostname` devuelve la IPv6 sin corchetes, así que van las dos formas.
+HOSTS_LOOPBACK = {"localhost", "127.0.0.1", "[::1]", "::1"}
+# Un scope de RFC 6749 §3.3: imprimibles sin espacio, comilla ni barra invertida.
+SCOPE_RE = re.compile(r"^[\x21\x23-\x5b\x5d-\x7e]+$")
+LARGO_SCOPE = 500
+# Los métodos de autenticación que un cliente puede PEDIR al registrarse. Se le registra
+# siempre como público (`none`): no se emite ningún secreto.
+METODOS_TOLERADOS = (None, "none", "client_secret_post", "client_secret_basic")
 
 MAXIMO_REDIRECTS = 5
 LARGO_URI = 500
@@ -202,20 +231,21 @@ def _metadatos_recurso(base: str) -> dict:
     }
 
 
-@router.get(METADATOS_RECURSO)
-@router.get(METADATOS_RECURSO + RUTA_MCP)
+@router.api_route(METADATOS_RECURSO, methods=["GET", "HEAD"])
+@router.api_route(METADATOS_RECURSO + RUTA_MCP, methods=["GET", "HEAD"])
 def metadatos_del_recurso() -> Response:
     """Los dos sitios donde la spec permite buscarlo: la raíz y la ruta del endpoint.
 
     Se sirven los dos con el mismo documento para no depender de cuál pruebe el cliente
-    (la spec le obliga a soportar ambos, pero no dice cuál intenta primero)."""
+    (la spec le obliga a soportar ambos, pero no dice cuál intenta primero). También
+    con HEAD: hay clientes que sondean así antes de leer."""
     base = base_publica()
     if base is None:
         return _apagado()
     return JSONResponse(_metadatos_recurso(base), headers=CABECERAS_METADATOS)
 
 
-@router.get(METADATOS_SERVIDOR)
+@router.api_route(METADATOS_SERVIDOR, methods=["GET", "HEAD"])
 def metadatos_del_servidor() -> Response:
     base = base_publica()
     if base is None:
@@ -285,13 +315,25 @@ def _cabeceras_pagina(destino: str | None = None) -> dict[str, str]:
     bloquea y la conexión muere ahí (visto en producción el 2026-10-13: "Sending form
     data ... violates ... form-action 'self'"). Se añade solo el origen del
     `redirect_uri` ya validado contra los registrados, nada más.
+
+    Un esquema propio sin host (`com.ejemplo.app:/cb`) no tiene origen que añadir: se
+    añade el esquema solo (`com.ejemplo.app:`), que es la forma que CSP tiene de nombrar
+    un destino así. Sin esto la vuelta a una app de escritorio se bloquearía siempre.
     """
     if not destino:
         return dict(CABECERAS_PAGINA)
     partes = urlsplit(destino)
-    if not partes.scheme or not partes.netloc:
+    esquema = partes.scheme.lower()
+    if not ESQUEMA_RE.match(esquema):
         return dict(CABECERAS_PAGINA)
-    origen = f"{partes.scheme}://{partes.netloc}"
+    if esquema in ("http", "https"):
+        if not partes.netloc or "@" in partes.netloc:
+            return dict(CABECERAS_PAGINA)
+        origen = f"{esquema}://{partes.netloc}"
+    elif "." in esquema:
+        origen = f"{esquema}:"
+    else:
+        return dict(CABECERAS_PAGINA)
     cabeceras = dict(CABECERAS_PAGINA)
     cabeceras["Content-Security-Policy"] = cabeceras["Content-Security-Policy"].replace(
         "form-action 'self'", f"form-action 'self' {origen}"
@@ -312,18 +354,49 @@ def _pagina(
     return HTMLResponse(documento, status_code=status, headers=_cabeceras_pagina(destino))
 
 
+def _a_donde_vuelve(destino: object) -> str:
+    """A dónde irá la persona después de entrar, dicho para alguien que no lee URLs.
+
+    Es lo único de esta página que NO declara el cliente a su gusto: el nombre lo pone
+    quien se registra (cualquiera puede llamarse "ChatGPT"), pero el destino es el
+    `redirect_uri` registrado y validado, y es a donde de verdad va el código."""
+    if not isinstance(destino, str) or not destino:
+        return ""
+    try:
+        partes = urlsplit(destino)
+    except ValueError:
+        return ""
+    esquema = partes.scheme.lower()
+    host = (partes.hostname or "").lower()
+    if esquema in ("http", "https") and host:
+        if host in HOSTS_LOOPBACK:
+            return "You will be returned to an application running on this computer."
+        return f"You will be returned to {host}."
+    if esquema:
+        return f"You will be returned to the application registered as {esquema}."
+    return ""
+
+
 def _pagina_login(
     solicitud: dict, error: str | None = None, email: str = "", status: int = 200
 ) -> HTMLResponse:
     """El formulario. Solo lleva el id de la solicitud: los parámetros de la autorización
     ya están validados y guardados, y no vuelven por aquí (ver `oauth_almacen`)."""
-    nombre = solicitud.get("client_name") or "an application"
+    nombre = solicitud.get("client_name")
+    quien = f'An application calling itself "{nombre}"' if nombre else "An application"
+    vuelta = _a_donde_vuelve(solicitud.get("redirect_uri"))
     aviso = f'<p class="error">{html.escape(error)}</p>\n' if error else ""
     cuerpo = (
         "<h1>Sign in to Handoff</h1>\n"
-        f'<p class="lead">{html.escape(nombre)} is asking to connect to your Handoff '
-        "workspace. Use the email and password you use for the panel.</p>\n"
-        f"{aviso}"
+        f'<p class="lead">{html.escape(quien)} is asking to connect to your Handoff '
+        "workspace. Use the email and password you use for the Handoff panel.</p>\n"
+        + (
+            f'<p class="lead"><strong>{html.escape(vuelta)}</strong> If you did not start '
+            "this from your own assistant, close this window.</p>\n"
+            if vuelta
+            else ""
+        )
+        + f"{aviso}"
         f'<form method="post" action="{RUTA_AUTORIZAR}">\n'
         f'<input type="hidden" name="request_id" value="{html.escape(str(solicitud["id"]))}">\n'
         '<label for="email">Email</label>\n'
@@ -334,10 +407,10 @@ def _pagina_login(
         ' autocomplete="current-password">\n'
         '<button type="submit">Sign in</button>\n'
         "</form>\n"
-        '<p class="muted">Only people on the team can connect. Once connected, this '
-        "application can read what the panel shows and make the same limited changes you "
-        "can; every change is recorded under your name. You can disconnect it at any time "
-        "from Settings &rarr; Connect your Claude.</p>"
+        '<p class="muted">Access is limited to authorised people. Once connected, this '
+        "application can read what the Handoff panel shows and make the same limited "
+        "changes you can; every change is recorded under your name. You can disconnect it "
+        "at any time from Settings in the Handoff panel.</p>"
     )
     return _pagina("Sign in to Handoff", cuerpo, status, destino=solicitud.get("redirect_uri"))
 
@@ -358,7 +431,11 @@ def _pagina_error(mensaje: str, status: int = 400) -> HTMLResponse:
 
 
 def _error_registro(error: str, descripcion: str) -> JSONResponse:
-    """RFC 7591 §3.2.2: 400 con `error` y `error_description`."""
+    """RFC 7591 §3.2.2: 400 con `error` y `error_description`.
+
+    El motivo queda en el log para poder diagnosticar una conexión que falla en vivo.
+    Las descripciones son frases fijas de este módulo: nunca la URI ni el cuerpo."""
+    logger.warning("oauth: registro rechazado (%s): %s", error, descripcion)
     return JSONResponse(
         {"error": error, "error_description": descripcion},
         status_code=400,
@@ -401,10 +478,11 @@ def _lista_de_textos(valor: object) -> list[str] | None:
 def _registrar(cuerpo: dict, ip: str) -> JSONResponse:
     espera = almacen.espera_restante(f"reg:{ip}")
     if espera:
+        logger.warning("oauth: registro frenado por demasiados registros desde una IP")
         return JSONResponse(
             {
                 "error": "temporarily_unavailable",
-                "error_description": "Too many registrations; try again later",
+                "error_description": "Too many registrations from this address. Try again later.",
             },
             status_code=429,
             headers={**CABECERAS_SIN_CACHE, "Retry-After": str(espera)},
@@ -424,14 +502,19 @@ def _registrar(cuerpo: dict, ip: str) -> JSONResponse:
                 "scheme, and must not contain a fragment",
             )
 
-    # Solo clientes públicos: no se emite ningún client_secret, así que un cliente que
-    # pida autenticarse con uno no podría usarlo (RFC 7591 §2 "token_endpoint_auth_method").
+    # Solo clientes públicos: no se emite ningún client_secret. Un cliente que PIDE
+    # autenticarse con secreto (hay asistentes que lo piden por defecto) queda registrado
+    # igualmente como público, y la respuesta se lo dice: `token_endpoint_auth_method:
+    # "none"` y ningún secreto (RFC 7591 §3.2.1: el servidor puede sustituir lo pedido).
+    # Cualquier otro método (JWT, mTLS) no se puede atender ni sustituir con sentido.
     metodo = cuerpo.get("token_endpoint_auth_method")
-    if metodo not in (None, "none"):
+    if metodo not in METODOS_TOLERADOS:
         return _error_registro(
             "invalid_client_metadata",
             "only public clients are supported: token_endpoint_auth_method must be none",
         )
+    if metodo not in (None, "none"):
+        logger.info("oauth: el cliente pidió secreto; se registra como público (none)")
 
     tipos = _lista_de_textos(cuerpo.get("response_types")) or ["code"]
     if "code" not in tipos:
@@ -520,9 +603,54 @@ def _redirigir(base: str, destino: str, params: dict[str, str]) -> RedirectRespo
     return RedirectResponse(url, status_code=303, headers=CABECERAS_SIN_CACHE)
 
 
+def _es_loopback(partes: SplitResult) -> bool:
+    return partes.scheme.lower() == "http" and (partes.hostname or "").lower() in HOSTS_LOOPBACK
+
+
+def redirect_registrada(destino: str, registradas: list[str]) -> bool:
+    """Si `destino` es una de las URIs que el cliente registró.
+
+    Comparación exacta: ni comodines, ni prefijos (OAuth 2.1 §4.1.2.1 y §7.5). La única
+    holgura es la de RFC 8252 §7.3 para apps de escritorio: si la registrada es `http`
+    en loopback, se compara todo MENOS el puerto, porque la app abre uno efímero cada
+    vez. No abre un redirector: el destino sigue siendo la propia máquina de la persona,
+    con el mismo host y la misma ruta que se registraron. Un `localhost` registrado no
+    vale para `127.0.0.1` ni al revés."""
+    if not destino:
+        return False
+    if destino in registradas:
+        return True
+    if not redirect_valida(destino):
+        return False
+    try:
+        pedido = urlsplit(destino)
+        _ = pedido.port  # un puerto que no es un número lanza ValueError
+    except ValueError:
+        return False
+    if not _es_loopback(pedido) or pedido.username is not None or pedido.password is not None:
+        return False
+    for uri in registradas:
+        try:
+            registrada = urlsplit(uri)
+        except ValueError:
+            continue
+        if (
+            _es_loopback(registrada)
+            and registrada.username is None
+            and registrada.password is None
+            and (registrada.hostname or "").lower() == (pedido.hostname or "").lower()
+            and registrada.path == pedido.path
+            and registrada.query == pedido.query
+        ):
+            return True
+    return False
+
+
 def _error_redirigido(
     base: str, destino: str, error: str, descripcion: str, state: str | None
 ) -> RedirectResponse:
+    # El motivo, para diagnosticar una conexión en vivo. Frases fijas: nunca la URI.
+    logger.warning("oauth: autorización rechazada (%s): %s", error, descripcion)
     params = {"error": error, "error_description": descripcion}
     if state is not None:
         params["state"] = state
@@ -550,9 +678,9 @@ def autorizar(request: Request) -> Response:
         return _pagina_error("This application is not registered with Handoff.")
 
     destino = params.get("redirect_uri") or ""
-    # Comparación exacta contra las registradas: ni comodines, ni prefijos, ni puertos
-    # distintos (OAuth 2.1 §4.1.2.1 y §7.5).
-    if destino not in (cliente["redirect_uris"] or []):
+    # Comparación exacta contra las registradas: ni comodines ni prefijos (OAuth 2.1
+    # §4.1.2.1 y §7.5); solo el puerto de un loopback puede variar (RFC 8252 §7.3).
+    if not redirect_registrada(destino, list(cliente["redirect_uris"] or [])):
         logger.warning("oauth: redirect_uri que no está registrada para el cliente")
         return _pagina_error(
             "The address this application asked us to return to is not one it registered."
@@ -584,11 +712,13 @@ def autorizar(request: Request) -> Response:
             base, destino, "invalid_request", "malformed code_challenge", state
         )
 
+    # Scopes: solo existe `mcp`, y es lo que se concede pida lo que pida el cliente. Los
+    # que no conocemos (`openid`, `offline_access`, `profile`...) se ignoran en vez de
+    # tumbar la conexión: no conceden nada, y la respuesta del token dice el scope real
+    # (RFC 6749 §3.3). Lo que sí se rechaza es un valor que no es una lista de scopes.
     pedido = params.get("scope")
-    if pedido is not None and set(pedido.split()) - {SCOPE}:
-        return _error_redirigido(
-            base, destino, "invalid_scope", f"the only scope is {SCOPE}", state
-        )
+    if pedido and (len(pedido) > LARGO_SCOPE or not all(SCOPE_RE.match(s) for s in pedido.split())):
+        return _error_redirigido(base, destino, "invalid_scope", "malformed scope", state)
 
     # RFC 8707: si el cliente dice para qué recurso quiere el token, tiene que ser este.
     pedido_recurso = params.get("resource")
@@ -643,13 +773,27 @@ def _login(solicitud_id: str, email: str, password: str, ip: str, settings: Sett
     resultado, correo = oauth_login.verificar(settings, email, password)
     if resultado == oauth_login.NO_DISPONIBLE:
         return _pagina_login(
-            solicitud, "We can't check your sign-in right now. Try again.", email, status=503
+            solicitud,
+            "We can't check your sign-in right now. Try again in a moment.",
+            email,
+            status=503,
+        )
+    if resultado == oauth_login.NO_PERMITIDO:
+        # La contraseña era correcta, pero la persona no está en la lista del MCP. Se
+        # dice claro (ya demostró que el correo es suyo) y no se emite nada: ni código
+        # ni sesión. El formulario sigue ahí por si tiene otra cuenta que sí puede.
+        return _pagina_login(
+            solicitud,
+            "This account is not allowed to connect an assistant to Handoff. "
+            "Access is limited to an approved list of people.",
+            email,
+            status=403,
         )
     if resultado != oauth_login.OK or correo is None:
         bloqueo = max(almacen.anotar_intento(clave) for clave in claves)
-        # El mismo mensaje para "la contraseña no es", "ese correo no existe" y "existe
-        # pero no está en el equipo": si no, esta página diría quién tiene cuenta.
-        mensaje = "Incorrect email or password, or this account can't connect."
+        # El mismo mensaje para "la contraseña no es" y "ese correo no existe": si no,
+        # esta página diría quién tiene cuenta.
+        mensaje = "Incorrect email or password."
         if bloqueo:
             mensaje += f" Too many attempts: wait {bloqueo} seconds."
         return _pagina_login(solicitud, mensaje, email, status=401)
@@ -685,11 +829,29 @@ async def autorizar_login(request: Request) -> Response:
 
 
 def _error_token(error: str, descripcion: str, status: int = 400) -> JSONResponse:
-    """RFC 6749 §5.2 / OAuth 2.1 §4.1.4: error en JSON y sin caché."""
+    """RFC 6749 §5.2 / OAuth 2.1 §4.1.4: error en JSON y sin caché. El motivo va al log
+    (frases fijas, nunca un token ni un código) para diagnosticar conexiones en vivo."""
+    logger.warning("oauth: token rechazado (%s): %s", error, descripcion)
     return JSONResponse(
         {"error": error, "error_description": descripcion},
         status_code=status,
         headers=CABECERAS_SIN_CACHE,
+    )
+
+
+def _sigue_permitido(email: str) -> bool | None:
+    """Si esta persona puede usar el MCP, o None si no se pudo preguntar. Quien llama
+    niega en los dos casos que no son True: sin poder leer la lista no se emite nada."""
+    try:
+        return oauth_login.puede_usar_mcp(email)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("oauth: no se pudo leer la lista de permitidos: %s", type(exc).__name__)
+        return None
+
+
+def _no_disponible() -> JSONResponse:
+    return _error_token(
+        "temporarily_unavailable", "We can't check access right now. Try again.", 503
     )
 
 
@@ -752,10 +914,13 @@ def _token_por_codigo(datos: dict) -> JSONResponse:
         return _error_token("invalid_target", "unknown resource")
 
     email = solicitud["email"]
-    if not oauth_login.es_del_panel(email):
+    pasa = _sigue_permitido(email)
+    if pasa is None:
+        return _no_disponible()
+    if not pasa:
         # Entre el login y el canje pasa un instante, pero si en ese instante alguien
-        # salió del equipo, no se emite nada.
-        return _error_token("invalid_grant", "this account can no longer connect")
+        # salió del equipo o de la lista, no se emite nada.
+        return _error_token("invalid_grant", "this account is not allowed to connect")
 
     sesion_id = almacen.crear_sesion(
         str(solicitud["id"]), email, solicitud["client_id"], solicitud["scope"]
@@ -787,9 +952,14 @@ def _token_por_refresh(datos: dict) -> JSONResponse:
     if client_id != sesion["client_id"]:
         logger.warning("oauth: refresh presentado por otro cliente")
         return _error_token("invalid_grant", "this refresh token was not issued to this client")
-    if not oauth_login.es_del_panel(sesion["email"]):
+    pasa = _sigue_permitido(sesion["email"])
+    if pasa is None:
+        return _no_disponible()
+    if not pasa:
+        # Fuera del equipo o fuera de la lista: la sesión se corta entera, no solo este
+        # refresh. Volver a la lista no la resucita: hay que conectar de nuevo.
         almacen.revocar_sesion(str(sesion["id"]))
-        return _error_token("invalid_grant", "this account can no longer connect")
+        return _error_token("invalid_grant", "this account is not allowed to connect")
 
     access, nuevo_refresh = almacen.emitir_tokens(str(sesion["id"]))
     return _respuesta_tokens(access, nuevo_refresh)

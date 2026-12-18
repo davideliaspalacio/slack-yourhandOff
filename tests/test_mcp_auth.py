@@ -1,12 +1,16 @@
 """Tokens del MCP remoto: la base (funciones del panel) y la puerta HTTP (`/mcp`).
 
 Lo que más importa aquí: sin token válido no corre ninguna herramienta, un token
-revocado deja de valer al instante, el tope diario corta con 429 y el token en claro
-no aparece nunca en la base, en el ledger ni en los logs.
+revocado deja de valer al instante, solo pasa quien está en la lista `mcp_emails`
+(0061; estar en el panel no basta, y la lista vacía es nadie), el tope diario corta sin
+ejecutar nada y el token en claro no aparece nunca en la base, en el ledger ni en los
+logs.
 """
 
 import json
 import logging
+import pathlib
+import re
 
 import psycopg
 import pytest
@@ -21,6 +25,10 @@ from tests.test_panel_rls import as_user
 ANA = "ana@example.com"
 BEA = "bea@example.com"
 EXTRANO = "intruso@example.com"
+# Está en el panel, pero no en la lista de quienes pueden usar el MCP.
+CARLA = "carla@example.com"
+
+MIGRACIONES = pathlib.Path(__file__).parent.parent / "supabase" / "migrations"
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
@@ -33,10 +41,20 @@ def llamada(nombre="resumen_costes", argumentos=None):
     return rpc("tools/call", {"name": nombre, "arguments": argumentos or {}})
 
 
+def permitir_mcp(*emails):
+    """Deja la lista `mcp_emails` (0061) exactamente con estos correos. Sin argumentos,
+    vacía: nadie. En producción se cambia a mano en la base; aquí también."""
+    db.execute(
+        "update config set value = %s::jsonb where key = 'mcp_emails'", (json.dumps(list(emails)),)
+    )
+
+
 @pytest.fixture
 def equipo(conn):
-    for email in (ANA, BEA):
+    """Ana y Bea: en el panel y en la lista del MCP. Carla: solo en el panel."""
+    for email in (ANA, BEA, CARLA):
         db.execute("insert into panel_users (email) values (%s)", (email,))
+    permitir_mcp(ANA, BEA)
 
 
 def crear(email, nombre="Claude de prueba"):
@@ -248,7 +266,28 @@ def test_tokens_are_independent(equipo, cliente):
     assert post(cliente, llamada(), dos).status_code == 200
 
 
-def test_the_daily_cap_returns_429_and_the_protocol_calls_do_not_count(
+def es_el_tope(r, id_=1):
+    """El tope dicho dentro del protocolo: 200 con un resultado de herramienta en error
+    y una frase en inglés que el asistente puede repetir."""
+    if r.status_code != 200:
+        return False
+    cuerpo = r.json()
+    return cuerpo == {
+        "jsonrpc": "2.0",
+        "id": id_,
+        "result": {
+            "content": [{"type": "text", "text": "Daily call limit reached. Try again tomorrow."}],
+            "isError": True,
+        },
+    }
+
+
+def paso(r):
+    """La herramienta corrió: 200 y un resultado que no es un error."""
+    return r.status_code == 200 and not r.json()["result"].get("isError")
+
+
+def test_the_daily_cap_is_said_inside_the_protocol_and_the_protocol_calls_do_not_count(
     equipo, cliente, restore_config
 ):
     db.execute("update config set value = '2'::jsonb where key = 'mcp_llamadas_por_dia'")
@@ -256,10 +295,11 @@ def test_the_daily_cap_returns_429_and_the_protocol_calls_do_not_count(
     # listar herramientas no gasta tope.
     for _ in range(4):
         assert post(cliente, rpc("tools/list"), token).status_code == 200
-    assert post(cliente, llamada(), token).status_code == 200
-    assert post(cliente, llamada(), token).status_code == 200
+    assert paso(post(cliente, llamada(), token))
+    assert paso(post(cliente, llamada(), token))
     r = post(cliente, llamada(), token)
-    assert r.status_code == 429
+    assert es_el_tope(r)
+    assert r.headers["content-type"].startswith("application/json")
     assert token not in r.text
     # Pasado el tope sigue pudiendo listar, y el contador no se pasó de 2.
     assert post(cliente, rpc("tools/list"), token).status_code == 200
@@ -269,24 +309,51 @@ def test_the_daily_cap_returns_429_and_the_protocol_calls_do_not_count(
 def test_a_cap_of_zero_switches_the_remote_mcp_off(equipo, cliente, restore_config):
     db.execute("update config set value = '0'::jsonb where key = 'mcp_llamadas_por_dia'")
     token = crear(ANA)
-    assert post(cliente, llamada(), token).status_code == 429
+    assert es_el_tope(post(cliente, llamada(), token))
+
+
+def test_nothing_runs_once_the_cap_is_reached(equipo, cliente, restore_config, monkeypatch):
+    db.execute("update config set value = '0'::jsonb where key = 'mcp_llamadas_por_dia'")
+    ejecutadas = []
+    monkeypatch.setattr(
+        mcp_remoto.ledger, "cost_summary", lambda *a, **k: ejecutadas.append(1) or {}
+    )
+    token = crear(ANA)
+    assert es_el_tope(post(cliente, llamada(), token))
+    assert ejecutadas == []
+    assert db.fetch_one("select count(*) as n from agent_actions")["n"] == 0
+
+
+def test_the_cap_answer_carries_the_id_of_the_request(equipo, cliente, restore_config):
+    db.execute("update config set value = '0'::jsonb where key = 'mcp_llamadas_por_dia'")
+    token = crear(ANA)
+    assert es_el_tope(post(cliente, {**llamada(), "id": "abc-7"}, token), "abc-7")
+
+
+def test_a_capped_call_with_no_id_to_answer_is_still_a_429(equipo, cliente, restore_config):
+    db.execute("update config set value = '0'::jsonb where key = 'mcp_llamadas_por_dia'")
+    token = crear(ANA)
+    sin_id = {k: v for k, v in llamada().items() if k != "id"}
+    r = post(cliente, sin_id, token)
+    assert r.status_code == 429
+    assert r.json() == {"error": "Daily call limit reached. Try again tomorrow."}
 
 
 def test_the_cap_is_per_token(equipo, cliente, restore_config):
     db.execute("update config set value = '1'::jsonb where key = 'mcp_llamadas_por_dia'")
     uno, dos = crear(ANA, "uno"), crear(BEA, "dos")
-    assert post(cliente, llamada(), uno).status_code == 200
-    assert post(cliente, llamada(), uno).status_code == 429
-    assert post(cliente, llamada(), dos).status_code == 200
+    assert paso(post(cliente, llamada(), uno))
+    assert es_el_tope(post(cliente, llamada(), uno))
+    assert paso(post(cliente, llamada(), dos))
 
 
 def test_the_counter_starts_over_on_a_new_day(equipo, cliente, restore_config):
     db.execute("update config set value = '1'::jsonb where key = 'mcp_llamadas_por_dia'")
     token = crear(ANA)
-    assert post(cliente, llamada(), token).status_code == 200
-    assert post(cliente, llamada(), token).status_code == 429
+    assert paso(post(cliente, llamada(), token))
+    assert es_el_tope(post(cliente, llamada(), token))
     db.execute("update mcp_tokens set dia_uso = dia_uso - 1")  # "ayer"
-    assert post(cliente, llamada(), token).status_code == 200
+    assert paso(post(cliente, llamada(), token))
     assert db.fetch_one("select usos_hoy from mcp_tokens")["usos_hoy"] == 1
 
 
@@ -295,7 +362,22 @@ def test_a_batch_counts_every_tool_call(equipo, cliente, restore_config):
     token = crear(ANA)
     lote = [{**llamada(), "id": i} for i in range(3)]
     r = post(cliente, lote, token)
-    assert r.status_code == 429
+    # Ninguna corrió, y cada una recibe su respuesta con su id.
+    assert r.status_code == 200
+    respuestas = r.json()
+    assert [x["id"] for x in respuestas] == [0, 1, 2]
+    assert all(x["result"]["isError"] for x in respuestas)
+    assert db.fetch_one("select usos_hoy from mcp_tokens")["usos_hoy"] == 0
+
+
+def test_in_a_capped_batch_the_other_requests_get_a_json_rpc_error(equipo, cliente, restore_config):
+    db.execute("update config set value = '0'::jsonb where key = 'mcp_llamadas_por_dia'")
+    token = crear(ANA)
+    lote = [{**llamada(), "id": 1}, rpc("tools/list", id_=2), {"jsonrpc": "2.0", "method": "x"}]
+    respuestas = post(cliente, lote, token).json()
+    assert [x["id"] for x in respuestas] == [1, 2]
+    assert respuestas[0]["result"]["isError"] is True
+    assert respuestas[1]["error"]["message"] == "Daily call limit reached. Try again tomorrow."
 
 
 def test_use_is_recorded_once_per_token_and_day_without_the_token(equipo, cliente):
@@ -331,7 +413,7 @@ def test_the_token_never_reaches_logs_ledger_or_error_bodies(
     token = crear(ANA)
     respuestas = [
         post(cliente, llamada(), token),  # 200
-        post(cliente, llamada(), token),  # 429
+        post(cliente, llamada(), token),  # el tope
         post(cliente, llamada(), "b" * 64),  # 401 desconocido
         cliente.post("/mcp", content="{", headers={**HEADERS, "Authorization": f"Bearer {token}"}),
     ]
@@ -375,3 +457,205 @@ def test_without_the_mcp_server_running_a_valid_token_gets_503(equipo):
         headers={**HEADERS, "Authorization": f"Bearer {token}"},
     )
     assert r.status_code == 503
+
+
+# --- solo la lista: estar en el panel no basta (0061) ---
+
+
+def test_the_list_is_seeded_empty_and_the_panel_cannot_change_it(equipo, restore_config):
+    # `conn` la deja como la siembra la migración; `equipo` la llena. Lo que importa
+    # aquí es que nadie se añade solo desde el panel.
+    sql = "update config set value = %s::jsonb where key = 'mcp_emails'"
+    for quien in (ANA, CARLA, EXTRANO):
+        assert as_user(quien, sql, (json.dumps([quien]),)) == 0
+    assert db.fetch_one("select value from config where key = 'mcp_emails'")["value"] == [ANA, BEA]
+
+
+def test_the_migration_seeds_the_list_empty(conn):
+    sql = (MIGRACIONES / "0061_mcp_solo_permitidos.sql").read_text()
+    assert "('mcp_emails', '[]'::jsonb)" in sql
+    # Y ningún correo de verdad en el repositorio: solo el de ejemplo del comentario.
+    assert set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", sql)) == {"persona@example.com"}
+    # `conn` la devuelve a ese estado antes de cada test.
+    assert db.fetch_one("select value from config where key = 'mcp_emails'")["value"] == []
+
+
+@pytest.mark.parametrize(
+    ("lista", "email", "esperado"),
+    [
+        ([ANA], ANA, True),
+        ([ANA], "ANA@EXAMPLE.COM", True),  # la comparación no depende de mayúsculas
+        (["  Ana@Example.com "], ANA, True),  # ni de espacios pegados al escribirla a mano
+        ([ANA], BEA, False),  # en el panel, fuera de la lista
+        ([], ANA, False),  # vacía es nadie
+        ([EXTRANO], EXTRANO, False),  # en la lista, fuera del panel
+        ("ana@example.com", ANA, False),  # no es una lista
+        ({"ana@example.com": True}, ANA, False),
+        (None, ANA, False),
+        ([None, 7, ["ana@example.com"]], ANA, False),  # elementos que no son texto
+        (["%"], ANA, False),  # sin comodines
+        ([ANA], "", False),
+        ([ANA], None, False),
+    ],
+)
+def test_who_is_allowed(equipo, restore_config, lista, email, esperado):
+    db.execute("update config set value = %s::jsonb where key = 'mcp_emails'", (json.dumps(lista),))
+    assert db.fetch_one("select public.mcp_permitido(%s) as ok", (email,))["ok"] is esperado
+    if email:
+        assert mcp_auth.permitido(email) is esperado
+
+
+def test_without_the_config_row_nobody_is_allowed(equipo, restore_config):
+    db.execute("delete from config where key = 'mcp_emails'")
+    assert mcp_auth.permitido(ANA) is False
+
+
+def test_the_panel_cannot_call_the_check_directly(equipo):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_user(ANA, "select public.mcp_permitido(%s)", (ANA,))
+
+
+def test_a_panel_user_outside_the_list_cannot_create_a_token(equipo):
+    with pytest.raises(psycopg.errors.RaiseException, match="limited to an approved list"):
+        crear(CARLA)
+    assert db.fetch_one("select count(*) as n from mcp_tokens")["n"] == 0
+    # Sus otras funciones (listar, revocar los que ya tuviera) siguen ahí.
+    assert listar(CARLA) == []
+
+
+def test_with_an_empty_list_nobody_creates_a_token(equipo):
+    permitir_mcp()
+    for quien in (ANA, BEA, CARLA):
+        with pytest.raises(psycopg.errors.RaiseException, match="not authorized"):
+            crear(quien)
+
+
+def test_a_valid_token_of_someone_outside_the_list_is_403_and_no_tool_runs(
+    equipo, cliente, monkeypatch, caplog
+):
+    token = crear(ANA)
+    assert paso(post(cliente, llamada(), token))
+    ejecutadas = []
+    monkeypatch.setattr(
+        mcp_remoto.ledger, "cost_summary", lambda *a, **k: ejecutadas.append(1) or {}
+    )
+    antes = db.fetch_one("select usos_hoy, ultimo_uso_at from mcp_tokens")
+    caplog.set_level(logging.DEBUG)
+    permitir_mcp(BEA)  # Ana sale de la lista: sin caché, corta en la petición siguiente
+
+    for cuerpo in (llamada(), rpc("tools/list"), rpc("initialize")):
+        r = post(cliente, cuerpo, token)
+        assert r.status_code == 403
+        assert r.json() == {
+            "error": "This account is not allowed to use the Handoff MCP server. "
+            "Access is limited to an approved list of people."
+        }
+        # Sin desafío: un 401 (o un 403 con `insufficient_scope`) haría que el cliente
+        # repitiera el OAuth sin fin, y volver a entrar no arregla nada.
+        assert "www-authenticate" not in r.headers
+        assert token not in r.text
+    assert cliente.get("/mcp", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    assert ejecutadas == []
+    # Ni cuenta contra el tope ni deja rastro de uso.
+    assert db.fetch_one("select usos_hoy, ultimo_uso_at from mcp_tokens") == antes
+    assert token not in caplog.text
+
+    # Y volver a la lista devuelve el acceso con el mismo token: no hubo revocación.
+    permitir_mcp(ANA)
+    assert post(cliente, rpc("tools/list"), token).status_code == 200
+
+
+def test_being_on_the_panel_is_not_enough(equipo, cliente):
+    """Un token que ya existía de antes de la lista (o metido a mano) no vale por sí solo."""
+    token = "c" * 64
+    db.execute(
+        "insert into mcp_tokens (email, nombre, token_hash, sufijo) values (%s, 'viejo', %s, %s)",
+        (CARLA, mcp_auth.hash_token(token), token[-4:]),
+    )
+    assert post(cliente, llamada(), token).status_code == 403
+    assert post(cliente, rpc("tools/list"), token).status_code == 403
+
+
+def test_someone_on_the_list_but_off_the_panel_is_refused(equipo, cliente):
+    token = crear(ANA)
+    db.execute("delete from panel_users where email = %s", (ANA,))
+    assert post(cliente, llamada(), token).status_code == 403
+
+
+def test_with_an_empty_list_every_valid_token_is_refused(equipo, cliente):
+    uno, dos = crear(ANA), crear(BEA)
+    permitir_mcp()
+    assert post(cliente, llamada(), uno).status_code == 403
+    assert post(cliente, llamada(), dos).status_code == 403
+
+
+def test_an_unknown_token_is_still_401_whatever_the_list_says(equipo, cliente):
+    permitir_mcp()
+    r = post(cliente, llamada(), "a" * 64)
+    assert r.status_code == 401
+    assert r.json() == {"error": "This credential is unknown, expired or revoked. Connect again."}
+
+
+def test_if_the_list_cannot_be_read_nobody_gets_in(equipo, cliente, monkeypatch):
+    token = crear(ANA)
+    ejecutadas = []
+    monkeypatch.setattr(
+        mcp_remoto.ledger, "cost_summary", lambda *a, **k: ejecutadas.append(1) or {}
+    )
+
+    def roto(email):
+        raise psycopg.OperationalError("la base no contesta")
+
+    monkeypatch.setattr(mcp_auth, "permitido", roto)
+    r = post(cliente, llamada(), token)
+    assert r.status_code == 503
+    assert r.json() == {
+        "error": "The Handoff MCP server is temporarily unavailable. Try again in a moment."
+    }
+    assert ejecutadas == []
+
+
+# --- la cabecera: con `Bearer` o el token a secas, y en ningún otro sitio ---
+
+
+def test_a_bare_token_in_the_authorization_header_works(equipo, cliente):
+    token = crear(ANA)
+    r = cliente.post(
+        "/mcp", content=json.dumps(rpc("tools/list")), headers={**HEADERS, "Authorization": token}
+    )
+    assert r.status_code == 200
+    minusculas = {**HEADERS, "Authorization": f"bearer {token}"}
+    assert cliente.post(
+        "/mcp", content=json.dumps(rpc("tools/list")), headers=minusculas
+    ).is_success
+
+
+@pytest.mark.parametrize("cabecera", ["x-api-key", "x-auth-token", "x-authorization", "cookie"])
+def test_the_token_in_any_other_header_is_not_accepted(equipo, cliente, cabecera):
+    token = crear(ANA)
+    r = cliente.post("/mcp", content=json.dumps(llamada()), headers={**HEADERS, cabecera: token})
+    assert r.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "valor",
+    ["a" * 63, "a" * 65, "A" * 64, "hmo_corto", "Basic", "Bearer", "token=" + "a" * 64],
+)
+def test_a_bare_value_that_is_not_one_of_our_tokens_is_401(valor):
+    assert mcp_auth.token_de_cabecera(valor) is None
+
+
+def test_every_refusal_of_the_gate_is_a_sentence_in_english(equipo, cliente):
+    sin = post(cliente, llamada())
+    assert sin.status_code == 401
+    assert sin.json() == {
+        "error": "Missing or malformed credential. Send 'Authorization: Bearer <token>'."
+    }
+    token = crear(ANA)
+    grande = cliente.post(
+        "/mcp",
+        content="x" * (mcp_auth.CUERPO_MAXIMO + 1),
+        headers={**HEADERS, "Authorization": f"Bearer {token}"},
+    )
+    assert grande.status_code == 413
+    assert grande.json() == {"error": "The request is too large."}

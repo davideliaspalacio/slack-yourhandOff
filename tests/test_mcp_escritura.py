@@ -22,7 +22,7 @@ from handoff_agent import db, mcp_escritura, mcp_identidad, mcp_remoto
 from handoff_agent.tools import prospects
 from handoff_agent.untrusted import TAG
 from handoff_agent.web import app as web_app
-from tests.test_mcp_auth import crear, llamada, post, rpc
+from tests.test_mcp_auth import crear, llamada, permitir_mcp, post, rpc
 from tests.test_mcp_remoto import _huella
 from tests.test_panel_rls import as_user
 
@@ -69,6 +69,8 @@ CLAVES_PROHIBIDAS = [
 def equipo(conn):
     for email in (ANA, BEA):
         db.execute("insert into panel_users (email) values (%s)", (email,))
+    # Para entrar por la puerta HTTP hace falta además estar en la lista (0061).
+    permitir_mcp(ANA, BEA)
 
 
 @pytest.fixture
@@ -877,7 +879,11 @@ def test_the_caller_cannot_choose_who_signs_the_change(equipo, gente, cliente):
     ]
 
 
-def test_a_valid_token_whose_owner_left_the_panel_cannot_write_but_can_read(equipo, gente, cliente):
+def test_a_valid_token_whose_owner_left_the_panel_can_neither_write_nor_read(
+    equipo, gente, cliente
+):
+    """Desde 0061 la puerta mira en cada petición que el dueño siga en el panel y en la
+    lista: antes solo lo miraban las escrituras, y un token así seguía leyendo."""
     token = crear(ANA)
     db.execute("delete from panel_users where email = %s", (ANA,))
     r = post(
@@ -885,10 +891,9 @@ def test_a_valid_token_whose_owner_left_the_panel_cannot_write_but_can_read(equi
         llamada("persona_cambiar_estado", {"id_o_slack_user_id": "U1", "estado": "cliente"}),
         token,
     )
-    assert r.status_code == 200 and r.json()["result"]["isError"] is True
-    assert "not authorized" in r.json()["result"]["content"][0]["text"]
+    assert r.status_code == 403
     assert estado_de("U1") == "nuevo" and auditoria() == []
-    assert post(cliente, llamada("resumen_costes"), token).status_code == 200
+    assert post(cliente, llamada("resumen_costes"), token).status_code == 403
 
 
 def test_the_http_error_for_a_cap_is_a_tool_error_not_a_429(equipo, gente, cliente, restore_config):
@@ -913,7 +918,11 @@ def test_writes_count_against_the_general_call_cap_too(equipo, gente, cliente, r
     token = crear(ANA)
     args = {"id_o_slack_user_id": "U1", "estado": "contactado"}
     assert post(cliente, llamada("persona_cambiar_estado", args), token).status_code == 200
-    assert post(cliente, llamada("persona_cambiar_estado", args), token).status_code == 429
+    # El tope general se dice dentro del protocolo (ver test_mcp_auth): 200 + isError.
+    r = post(cliente, llamada("persona_cambiar_estado", args), token)
+    assert r.status_code == 200 and r.json()["result"]["isError"] is True
+    assert "Daily call limit reached" in r.json()["result"]["content"][0]["text"]
+    assert estado_de("U1") == "contactado"
 
 
 def test_the_gate_sets_the_identity_per_request_and_removes_it_afterwards(equipo, cliente):

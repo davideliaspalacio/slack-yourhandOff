@@ -150,6 +150,10 @@ def conn(database_url):
             cur.execute(
                 "update config set value = '\"\"'::jsonb where key = 'founders_club_team_id'"
             )
+            # La lista de quienes pueden usar el MCP remoto (0061) vuelve a estar vacía,
+            # que es nadie: un test que necesita acceso lo pide él (`permitir_mcp`), y
+            # ninguno lo hereda de otro.
+            cur.execute("update config set value = '[]'::jsonb where key = 'mcp_emails'")
         yield connection
 
 
