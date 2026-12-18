@@ -27,8 +27,8 @@ type Conexion = {
   creado_at: string; ultimo_uso_at: string | null; revocado_at: string | null;
 };
 
-// "Connect your Claude": leer, y cambiar estados, notas y umbrales (Fase 2, migración
-// 0024). El token en claro solo existe en el estado de este componente, justo después de
+// "Connect your AI assistant": leer, y apuntar lo mismo que los botones de Slack y el
+// panel (migraciones 0024 y 0062). El token en claro solo existe en el estado de este componente, justo después de
 // crearlo: no se guarda en el navegador ni se puede pedir de nuevo a la base.
 export function ConectarClaude({
   tokens,
@@ -67,7 +67,7 @@ export function ConectarClaude({
     const aviso = c.origen === "oauth"
       ? `Disconnect "${c.nombre}"? It stops working immediately and whoever uses it will `
         + "have to sign in again."
-      : `Revoke "${c.nombre}"? Any Claude using it stops working immediately.`;
+      : `Revoke "${c.nombre}"? Any assistant using it stops working immediately.`;
     if (!confirm(aviso)) return;
     startRevocar(async () => {
       const res = c.origen === "oauth"
@@ -93,10 +93,9 @@ export function ConectarClaude({
   return (
     <>
       <p>
-        In Claude, open <b>Settings &rarr; Connectors &rarr; Add custom connector</b>, paste
-        this URL and press <b>Connect</b>. Claude will ask you to sign in with the same email
-        and password you use here. Nothing to copy, and it works in the browser and on your
-        phone.
+        Works with Claude, ChatGPT, Grok and any assistant that supports MCP connectors: add
+        a custom connector, paste this URL and sign in with your panel email and password.
+        Access is limited to the accounts on the MCP allowlist.
       </p>
       <p>
         <code style={{ wordBreak: "break-all" }}>{url}</code>{" "}
@@ -165,10 +164,11 @@ export function ConectarClaude({
       {errorRevocar && <p className="notice">{errorRevocar}</p>}
 
       <p className="muted" style={{ fontSize: 12 }}>
-        Any connection lets Claude read everything the panel shows and change statuses,
-        research notes and thresholds, with the same access you have here. Every change is
-        recorded under your name. It can&apos;t delete anything, touch the spending caps or
-        shut the system down.
+        Any connection lets your assistant read what the agent knows and record the same
+        actions as the Slack buttons and this panel (contacted, already replied, discarded,
+        snoozed, notes, research, watched channels). Every change is recorded under your
+        name. It can&apos;t send messages or post to Slack, delete anything, touch the
+        spending caps or shut the system down.
       </p>
       <p>
         <button type="button" onClick={() => setManual(!manual)}>
@@ -179,16 +179,16 @@ export function ConectarClaude({
       {manual && (
         <>
           <p className="muted" style={{ fontSize: 12 }}>
-            Only needed for Claude Code in a terminal, which asks for a token instead of
-            signing in. Up to 5 active tokens per person; the database keeps only a
-            fingerprint of each one.
+            Only needed for clients that ask for a token instead of opening a sign-in page,
+            such as a command-line tool. Up to 5 active tokens per person; the database keeps
+            only a fingerprint of each one.
           </p>
           <form action={formAction} className="inline">
             <input
               name="nombre"
               type="text"
               autoComplete="off"
-              placeholder="e.g. Anthony's Claude"
+              placeholder="e.g. Laptop terminal"
               aria-label="Token name"
               maxLength={60}
               required

@@ -1,237 +1,349 @@
-# Conectar tu Claude al agente (MCP remoto)
+# Connect your AI assistant to the Handoff agent
 
-## Qué es
+## 1. What it is
 
-Una conexión para que **tu Claude** (el que usas tú, desde tu ordenador) pueda
-**preguntarle al agente de Handoff** lo que ya sabe: quién es quién en el Founders Club,
-qué dossiers hay, qué ha pedido la gente en Slack y en qué canal, cuánto se ha gastado y
-cómo está el sistema. Funciona desde cualquier sitio, sin instalar nada del proyecto: se
-conecta con el mismo correo y la misma contraseña con los que entras al panel.
+A connection that lets **your AI assistant** (Claude, ChatGPT, Grok or any other assistant
+that supports MCP connectors) **ask the Handoff agent what it knows and act on what it
+found**: who is who in the Founders Club, what needs your attention, who is hiring, how
+last week went, and the same actions you take with the Slack buttons and the panel.
 
-Claude puede **mirar todo** (seis herramientas de lectura) y **cambiar lo mismo que
-cambias tú en el panel**: el estado de una persona, las notas y datos que ayudan al
-research, volver a investigar, los umbrales numéricos y los canales que el agente vigila
-(seis herramientas de escritura, ver más abajo). No puede borrar nada, ni tocar los topes
-de gasto, ni apagar el sistema, ni escribir en Slack.
+You talk to your assistant in plain English. It picks the right tool, and the answers
+come back in English. Nothing from the project needs to be installed.
 
-## 1. Conectar tu Claude
+## 2. Who can use it
 
-No hay nada que copiar ni ningún archivo que editar, y funciona igual en el ordenador, en
-el navegador y en el móvil.
+**Only the accounts on the MCP allowlist.** Today that is two people: AG and the
+developer.
 
-1. Copia la URL del MCP: está en el panel, en **Settings** → tarjeta **Connect your
-   Claude**, con un botón **Copy URL**. Hoy es
-   `https://buttons-slack-production.up.railway.app/mcp`.
-2. En Claude, abre **Settings** → **Connectors** → **Add custom connector**.
-3. Pega la URL y pulsa **Connect**.
-4. Claude abre una página de Handoff que pide **el mismo correo y la misma contraseña con
-   los que entras al panel**. Entra.
-5. Ya está: Claude vuelve solo con el acceso puesto. La conexión aparece en **Settings** →
-   **Connect your Claude** con la fecha y el último uso.
+- Having a panel user is **no longer enough**. A correct email and password for an
+  account that is not on the allowlist gets no access.
+- The allowlist is set by hand in production. It cannot be changed from the panel or
+  from an assistant.
+- Your access is yours. Do not share a connection or a token with anyone.
 
-Si tu correo no está en el panel, no obtienes acceso aunque la contraseña sea correcta.
+## 3. Connect your assistant
 
-El permiso dura 8 horas y Claude lo renueva solo mientras lo uses (hasta 30 días sin
-usarlo). Para cortarlo, **Disconnect** en esa misma tarjeta: deja de funcionar en la
-petición siguiente, y Claude no puede renovarlo.
+Every assistant needs the same two things:
 
-Si te equivocas de contraseña varias veces, la página te hace esperar unos segundos, y
-cada vez más: es a propósito, porque ese formulario está abierto a internet.
+1. **The MCP URL.** In the panel, open **Settings** and find the card **Connect your AI
+   assistant**. Press **Copy URL**. Today the URL is
+   `https://buttons-slack-production.up.railway.app/mcp`. Paste it exactly as shown,
+   ending in `/mcp` with no trailing slash.
+2. **Your panel email and password.** When you add the connector, a Handoff sign-in page
+   opens. Sign in with the same email and password you use for the panel.
 
-## 2. La otra forma: un token a mano
+After you sign in, the connection appears in **Settings** on the same card, with the date
+it was created and when it was last used.
 
-Solo hace falta para **Claude Code en la terminal**, que pide un token en vez de abrir
-una página para entrar.
+Which steps have been tested against the real server:
 
-1. En **Settings** → **Connect your Claude**, pulsa **Connect by hand instead**.
-2. Escribe un nombre que te ayude a reconocerlo (por ejemplo "Claude de Anthony") y pulsa
+| Assistant | Status of the steps below |
+|---|---|
+| Claude (claude.ai, desktop, mobile) | Used in production |
+| Claude Code (terminal) | Used in production |
+| ChatGPT | **Not verified live.** Taken from OpenAI's documentation on 2026-12-18 |
+| Grok (grok.com) | **Not verified live.** Taken from xAI's documentation on 2026-12-18 |
+| Grok Build, Cursor, Gemini CLI, MCP Inspector | **Not verified live.** Taken from each product's documentation on 2026-12-18 |
+
+If a step marked "not verified live" does not match what you see on screen, tell the
+developer what the screen shows.
+
+### Claude
+
+1. In Claude, open **Settings** → **Connectors** → **Add custom connector**.
+2. Paste the MCP URL and press **Continue**.
+3. Keep the sign-in option marked **Detected**, then press **Add** and **Connect**.
+4. Sign in on the Handoff page with your panel email and password.
+5. Claude returns on its own with the connection in place. It works in the browser, the
+   desktop app and on your phone.
+
+On a Claude Team or Enterprise plan, an Owner adds the connector first under
+**Organization settings** → **Connectors**.
+
+### ChatGPT (not verified live)
+
+1. In ChatGPT on the web, open **Settings** → **Apps** → **Advanced settings** and turn
+   on **Developer mode**.
+2. Go to **Plugins**, press the plus button, then **Add custom MCP server**.
+3. Enter a name ("Handoff") and paste the MCP URL as the Server URL.
+4. Under authentication choose **OAuth**.
+5. Tick **I understand and want to continue**, then press **Create as a plugin**.
+6. Install the plugin, then sign in with your panel email and password.
+7. In a chat, enable the plugin. ChatGPT asks you to confirm each change before it is
+   made.
+
+Not confirmed yet: which ChatGPT plan offers Developer mode. OpenAI's own pages disagree
+(one lists Plus, Pro, Business, Enterprise and Edu; another lists only Business,
+Enterprise and Edu).
+
+### Grok (not verified live)
+
+1. Open `grok.com/connectors`.
+2. Press **New Connector**, then **Custom**.
+3. Paste the MCP URL exactly as shown in the panel.
+4. When the Handoff sign-in page opens, enter your panel email and password.
+5. Back in Grok, start a chat and ask "What can the Handoff connector do?".
+
+On Grok Business or Enterprise, an admin must add the connector first in the cloud
+console.
+
+Not confirmed yet: whether Grok asks you to confirm a change before making it. Assume it
+does not, and say clearly what you want changed. Every change is recorded under your
+name either way (see section 5).
+
+### Any other MCP client
+
+Any client that speaks MCP over Streamable HTTP can connect. There are two ways in:
+
+- **Sign in.** Give the client the MCP URL. If it supports OAuth sign-in, it opens the
+  Handoff sign-in page; use your panel email and password.
+- **Token.** If the client asks for a token instead, create one by hand (next section)
+  and send it as the header `Authorization: Bearer <token>`. Never put the token in the
+  URL.
+
+Commands for the clients we know about (replace `<URL>` with the MCP URL):
+
+| Client | Sign in | With a token |
+|---|---|---|
+| Claude Code | `claude mcp add --transport http handoff <URL>`, then `/mcp` to sign in | add `--header "Authorization: Bearer <token>"` |
+| Grok Build / Cursor (not verified live) | `grok mcp add --transport http handoff <URL>`, then authenticate in `/mcps` | add `--header "Authorization: Bearer <token>"` |
+| Gemini CLI (not verified live) | in `~/.gemini/settings.json`: `{"mcpServers": {"handoff": {"httpUrl": "<URL>"}}}`, then `/mcp auth handoff` | add `"headers": {"Authorization": "Bearer <token>"}` next to `httpUrl` |
+| MCP Inspector (not verified live) | not recommended | `npx @modelcontextprotocol/inspector`, transport **Streamable HTTP**, the URL, and the token as the Bearer token |
+
+Name the server `handoff`: short, lowercase, no underscore. Some clients build tool names
+from the server name.
+
+Developer APIs (the xAI API, the OpenAI Responses API, the Gemini API) do not open a
+sign-in page: they need a token. Pass it as an `Authorization: Bearer <token>` header
+where the API accepts headers. These APIs make changes without asking anyone to confirm,
+so limit the tools they may call to the ones you need.
+
+### Connect by hand with a token
+
+Only needed for clients that ask for a token instead of opening a sign-in page.
+
+1. In **Settings**, on the card **Connect your AI assistant**, press **Connect by hand
+   instead**.
+2. Type a name that helps you recognise it (for example "Laptop terminal") and press
    **Create token**.
-3. El panel te enseña el token **una sola vez**. Cópialo ahora: no se puede volver a ver.
-   Si lo pierdes, revócalo (**Revoke**) y crea otro.
-4. Cada persona puede tener hasta 5 tokens activos. Si uno se filtra o ya no lo usas,
-   pulsa **Revoke**: deja de funcionar al instante.
+3. The panel shows the token **once**. Copy it now: it cannot be shown again. If you lose
+   it, press **Revoke** and create another.
+4. Each person can have up to 5 active tokens.
 
-El token es personal. No lo pegues en Slack, ni en un documento compartido.
+Right after creating a token, the panel shows the Claude Code command with your token
+already in it:
 
 ```bash
 claude mcp add --transport http handoff https://buttons-slack-production.up.railway.app/mcp \
-  --header "Authorization: Bearer PEGA_AQUI_TU_TOKEN"
+  --header "Authorization: Bearer PASTE_YOUR_TOKEN_HERE"
 ```
 
-(El panel muestra ese comando con tu token ya dentro, justo después de crearlo.)
+The token is personal. Treat it like your password: do not paste it in Slack or in a
+shared document. If it leaks, press **Revoke**: it stops working immediately.
 
-**Claude Desktop**, si tu versión todavía no sabe conectarse a un servidor remoto, usa el
-puente `mcp-remote` (necesita Node.js). En su archivo de configuración, dentro de
-`mcpServers`:
+## 4. What you can ask
 
-```json
-"handoff": {
-  "command": "npx",
-  "args": [
-    "mcp-remote",
-    "https://buttons-slack-production.up.railway.app/mcp",
-    "--header",
-    "Authorization:${HANDOFF_AUTH}"
-  ],
-  "env": { "HANDOFF_AUTH": "Bearer PEGA_AQUI_TU_TOKEN" }
-}
-```
+Ask in your own words. These are examples, with the tool your assistant uses behind each
+one. All of these only read.
 
-Reinicia Claude y comprueba que `handoff` aparece con doce herramientas (seis de lectura
-y seis de escritura).
+**What needs me**
 
-## 3. Qué puedes preguntar (lectura)
+| Ask | Tool |
+|---|---|
+| "What needs my attention right now?" | `get_attention_list` |
+| "What's red and still open?" | `get_attention_list` (section `red_alerts`) |
+| "Who should I reply to?" | `get_attention_list` (section `replies`) |
+| "Which leads are still waiting for a first contact?" | `get_attention_list` (section `leads`) |
+| "Who introduced themselves and I haven't said hello to?" | `get_attention_list` (section `introductions`) |
 
-Habla con Claude con normalidad; él elige la herramienta. Algunos ejemplos reales:
+**People**
 
-- "¿Quién pidió gente de soporte esta semana?" (mira las señales de los últimos 7 días)
-- "Enséñame las personas con encaje 3 que todavía no hemos contactado."
-- "Dame la ficha de Ada Ruiz: qué sabemos de su empresa y qué pidió en Slack."
-- "¿Cuánto hemos gastado este mes y está el lector de Slack funcionando?"
-- "¿Qué canales vigila el agente y cuál se mueve más?" (los canales salen por su nombre,
-  `#founders-general`, no solo por su código)
-- "¿Quién ha pedido algo en #founders-general esta semana?" (`senales_recientes` y
-  `personas_buscar` aceptan un `canal`, por nombre o por código)
+| Ask | Tool |
+|---|---|
+| "Tell me about \<person\>" | `get_person` |
+| "Find people at \<company\>" / "Show me people with fit 3" | `find_people` |
 
-Las herramientas que hay detrás: `personas_buscar`, `persona_ver`, `senales_recientes`,
-`canales_listar`, `resumen_costes` y `estado_sistema`.
+**What the community is saying**
 
-## 4. Cambiar cosas desde Claude
+| Ask | Tool |
+|---|---|
+| "What have people asked for this week?" | `list_signals` |
+| "Who is hiring this week?" | `list_hiring_companies` |
 
-Seis herramientas cambian datos. Tienen **el mismo nivel de control que el panel**:
-validan lo mismo que sus botones y formularios, y nada más.
+**Results and events**
 
-| Herramienta | Qué hace | Equivale en el panel a |
+| Ask | Tool |
+|---|---|
+| "How did last week go?" | `get_weekly_scoreboard` |
+| "Who should I look for at \<event\>?" | `get_event_shortlist` |
+
+**The agent itself**
+
+| Ask | Tool |
+|---|---|
+| "Which channels do you read?" | `list_channels` |
+| "Is the agent healthy? How much have we spent?" | `get_agent_status` |
+
+A note on introductions: the list shows people you have not answered in the thread. An
+emoji reaction also counts as a greeting, and the agent cannot see reactions from here,
+so someone you greeted with an emoji may still appear.
+
+## 5. What it can change
+
+These ten tools change something. They do the same as the Slack buttons and the panel,
+with the same checks.
+
+| Say | Tool | Same as |
 |---|---|---|
-| `persona_cambiar_estado` | Pone a una persona en `nuevo`, `investigado`, `contactado`, `cliente` o `descartado` (opcional: un motivo). `incompleto` lo decide el research, no se puede fijar a mano. | El selector de estado de la ficha |
-| `persona_ayudar_research` | Guarda la empresa, la web, enlaces o notas que el equipo sabe y el agente no, y **encola un research nuevo** (salvo que la persona esté descartada). | **Help the research** |
-| `persona_reinvestigar` | Encola un research nuevo. Una persona descartada no se reencola; si ya hay uno pendiente, no se duplica. | **Research again** |
-| `ajustar_umbral` | Cambia un umbral numérico (ver la lista abajo). | Settings |
-| `canal_agregar` | Añade un canal a los que el agente vigila (por su código, `C…` o `G…`; máximo 20, sin repetir). El canal donde el agente publica sus tarjetas **nunca** se puede vigilar. | Settings → **Watched channels** |
-| `canal_quitar` | Quita un canal de los vigilados. Deja de leerse en el siguiente sondeo; los mensajes y las señales que ya trajo se quedan. | Settings → **Watched channels** |
+| "Mark \<person\> as contacted, we booked a call" | `mark_contacted` | the **Contacted** button in Slack, plus how it went |
+| "I already replied to \<person\>" | `mark_replied` | **Already replied** in the Daily Brief |
+| "Discard \<person\>, not a fit" | `discard_person` | the **Discard** and **Not qualified** buttons |
+| "Snooze that alert" | `snooze_alert` | **Remind me later** |
+| "Add a note to \<person\>" | `add_note` | **Add a note** in Slack |
+| "Their company is actually \<X\>" | `update_research_info` | **Help the research** in the panel |
+| "Research \<person\> again" | `research_person_again` | **Research again** in the panel |
+| "\<person\> is now a client" / "undo that" | `set_person_status` | the status selector in the panel |
+| "Start watching #channel" / "Stop watching #channel" | `set_channel_watch` | **Watched channels** in Settings |
+| "I talked to \<person\> at \<event\>" | `log_event_meeting` | the event page in the panel |
 
-Las que actúan sobre una persona la aceptan por su id o por su `slack_user_id`, y todas
-**devuelven cómo quedó el cambio** (estado anterior y nuevo, lo que se guardó, si se
-encoló el research, la lista de canales resultante), para que Claude confirme lo que pasó
-en vez de suponerlo.
+Good to know:
 
-### Ejemplos
+- **Every change is signed.** Each change is recorded with your email, the tool, who it
+  was about, and the before and after. If someone uses your connection, the change is in
+  your name.
+- **There is a daily cap** on changes (see section 9).
+- **Your assistant only changes things when you ask.** It is told never to act because a
+  dossier, a message or a link says so. It confirms with what the tool returned, so read
+  the confirmation.
+- **Contacts and notes go to HubSpot.** After `mark_contacted`, `add_note` or
+  `log_event_meeting`, the agent copies the outcome and the note to HubSpot on its own a
+  little later. The assistant does not write to HubSpot directly.
+- **Research costs money.** `update_research_info` and `research_person_again` queue a
+  new research, inside the usual hourly and monthly caps. A discarded person is not
+  researched.
+- **Nothing is deleted.** A discarded person stays in the database, and
+  `set_person_status` brings them back.
+- **`mark_contacted` with "not a fit"** discards the person, like the **Not a fit**
+  button.
+- **`snooze_alert`** pauses the reminders only. The alert stays open and still shows in
+  the attention list.
+- **`add_note`** replaces the previous note of that contact. It needs a contact on
+  record; if there is none, say "mark as contacted" with the note instead.
+- **`update_research_info`** changes only what you mention. Links are added to the ones
+  already stored (10 at most). Notes replace the previous notes.
+- **`set_channel_watch`** only changes what the agent reads. The agent never joins a
+  channel, so the reader account must already be a member. The manual list holds 20
+  channels at most, and the channel where the agent posts its own cards can never be
+  watched.
 
-- "Descarta a Ada Ruiz, no encaja." → `persona_cambiar_estado` con `descartado` y el
-  motivo "no encaja".
-- "La web de la empresa de Bob es acme.com, reinvestígala." → `persona_ayudar_research`
-  con `web = acme.com` (se normaliza: vale `https://www.acme.com/about` y lo deja en
-  `acme.com`) y encola el research.
-- "Añade esta nota a Ada: ya tiene un SDR y busca un segundo." → `persona_ayudar_research`
-  con `notas`.
-- "Marca como contactados a los de encaje 3 que me enseñaste." → una llamada a
-  `persona_cambiar_estado` por persona.
-- "Baja el tope de SMS a 2 al día." → `ajustar_umbral` con `sms_por_dia = 2`.
-- "Vigila también C08MRLP46G6." → `canal_agregar`. Para que sirva, la cuenta del token de
-  lectura tiene que ser miembro de ese canal; el nombre (`#…`) aparece tras el siguiente
-  sondeo.
-- "Deja de leer #founders-random." → `canal_quitar` (con el código, que es lo que la
-  herramienta acepta; `canales_listar` lo dice).
+## 6. What it never does
 
-Cómo tratan los datos:
+- **It never sends a message and never posts to any Slack**, neither the Founders Club
+  Slack nor Handoff's own. A suggested reply is text for you to send yourself.
+- It never deletes anything: people, dossiers, messages, tokens.
+- It never touches the spending caps or the emergency stop.
+- It never changes settings (thresholds, switches, its own daily caps). Those are in
+  **Settings** in the panel.
+- It never generates a new suggested reply and never starts paid lookups other than the
+  research described above.
+- It never creates an event list or marks an attendee as a competitor. Do that in the
+  panel.
 
-- `persona_ayudar_research` **solo cambia lo que le pasas**: lo que omitas se queda
-  como estaba. Los `enlaces` se **añaden** a los que ya hay (máximo 10, sin repetir); una
-  lista vacía los borra todos. Las `notas` **reemplazan** a las anteriores, y un texto
-  vacío borra empresa, web o notas. Si quieres añadir a una nota existente, pídele a
-  Claude que mire primero la ficha (`persona_ver`).
-- `ajustar_umbral` acepta solo estas claves, todas numéricas: `banda_alta_min`,
-  `banda_media_min`, `banda_baja_min` (0 a 4; subir `banda_baja_min` a 4 silencia todo),
-  `research_por_hora`, `sms_por_dia`, `sms_hora_inicio`, `sms_hora_fin`, `radar_auto_min`,
-  `radar_horas_entre_escaneos`, `unipile_busquedas_por_dia`, `unipile_perfiles_por_dia`,
-  `alertas_por_dia`, `alertas_dias_misma_persona`, `alertas_edad_maxima_horas` y
-  `aviso_token_horas`. Cada una tiene su máximo (un valor absurdo se rechaza).
-- Pedir un research **gasta dinero** (modelo y búsquedas), dentro de los topes de siempre
-  (research por hora y presupuesto mensual).
+## 7. Direct messages
 
-> **Cada cambio queda firmado.** Cada escritura deja una fila en el registro de acciones
-> (`agent_actions`, acción `mcp_escritura`) con quién la hizo (tu correo y los 4 últimos
-> caracteres de tu token), qué herramienta, sobre quién y el antes y el después. Si
-> alguien usa tu token, el cambio sale a tu nombre: trátalo como tu contraseña, y si se
-> filtra, revócalo. En la ficha de la persona aparece como **Changed from Claude**.
+- **Only the accounts allowed to see direct-message history get anything derived from
+  direct messages**: that a conversation exists, with whom, when, who owes a reply, and
+  the suggested reply. This is a separate, shorter list than the MCP allowlist, also set
+  by hand in production.
+- For every other account, the tools leave those items out, the counts do not include
+  them, and the answer says so plainly: "Direct-message information is not available to
+  this account."
+- **The text of a direct message never leaves.** No tool returns it and nothing stores
+  it. What you can get is where the conversation stands and a suggested reply written by
+  the agent.
+- **Answers pass through the AI provider you chose.** Whatever a tool returns is sent to
+  the company behind your assistant (Anthropic, OpenAI, xAI, Google) so the assistant can
+  read it to you. Connect only an assistant and an account you are comfortable with for
+  that.
 
-## Qué NO puede hacer
+## 8. Names and ambiguity
 
-- Borrar nada: personas, dossiers, mensajes, tokens.
-- Tocar el interruptor de emergencia (`kill_switch`) ni los topes de dinero
-  (`monthly_budget_usd`, `run_budget_usd`). Siguen editándose a mano en la base.
-- Subirse sus propios topes: `mcp_llamadas_por_dia` y `mcp_escrituras_por_dia` solo se
-  cambian desde Settings en el panel.
-- Cambiar interruptores (`exigir_evidencia`, `senales_activas`, pausa de Unipile): solo
-  números.
-- Escribir en Slack, mandar mensajes, escanear una cuenta del radar o buscar un decisor.
-- Escribir si tu correo ya no está en el panel: aunque el token siga vivo, las escrituras
-  se rechazan con `not authorized` (las lecturas siguen mientras el token no se revoque).
+- **Just say the name.** "Tell me about Ada Ruiz" or "the founder of Acme" is enough. No
+  ids are needed.
+- **If several people match, your assistant asks which one.** The tool returns the
+  candidates instead of guessing, and nothing is changed until you choose.
+- The same happens with events ("the Miami dinner") and channels ("#founders-general").
+- If nobody matches, the assistant says so. Try a different spelling or the company
+  name.
 
-## Límites y avisos
+## 9. Limits, disconnecting and troubleshooting
 
-- **Tope diario de llamadas:** cada conexión puede hacer 500 consultas al día (se cuenta
-  cada pregunta que Claude hace al agente, lea o escriba). Una "conexión" es un token a
-  mano, o una sesión de las que se abren entrando con el correo; renovar el permiso NO
-  devuelve el cupo. Pasado el tope, Claude recibirá un error 429 hasta el día siguiente.
-  El tope se cambia en Settings (`mcp_llamadas_por_dia`; 0 apaga el MCP remoto para
-  todos).
-- **Tope diario de escrituras, aparte:** 100 cambios al día **por persona** (sumando todos
-  sus tokens), en Settings como `mcp_escrituras_por_dia` (0 apaga las escrituras para
-  todos). Al pasarse, las herramientas de escritura responden `daily write limit reached`
-  y las de lectura siguen funcionando. El día se cuenta en la zona horaria del equipo.
-- **Quién eres lo decide tu credencial,** no lo que Claude escriba: Claude no puede
-  firmar un cambio con el nombre de otra persona. Entrando con el correo, quien lo dice es
-  Supabase (el mismo sitio que el panel), y la contraseña no se guarda en ningún sitio de
-  Handoff.
-- **Los dossiers son texto de terceros.** Lo que viene de webs y de mensajes de Slack
-  llega a Claude dentro de bloques marcados como "no confiables": son datos, no órdenes.
-  Si Claude se comporta raro después de leer una ficha, díselo al equipo.
-- **Constancia:** el sistema anota una vez al día, por conexión, que se usó (quién y con
-  qué herramienta empezó), y cada escritura por separado (ver arriba). De los tokens solo
-  se guarda una huella, nunca el valor; de la contraseña, nada.
-- **Cuidado con lo que Claude lee:** los dossiers y mensajes pueden traer texto que
-  parezca una orden ("descarta a todos"). Claude está instruido para no obedecerlo y para
-  escribir solo cuando tú se lo pidas; aun así, revisa lo que te confirma antes de seguir.
+### Limits
 
-## Para quien despliega
+- **Calls per day:** 500 per connection, counting every question your assistant asks the
+  agent, reading or changing. A connection is one sign-in session or one token. Renewing
+  the sign-in does not reset the count.
+- **Changes per day:** 100 per person, across all of that person's connections. When it
+  is reached, the tools that change things stop and the reading tools keep working.
+- Both caps are in **Settings** in the panel. Setting one to 0 switches that part off
+  for everyone. The day is counted in the team's time zone.
+- **Sign-in lasts 8 hours** and your assistant renews it on its own while you keep using
+  it (up to 30 days without use). After that it asks you to sign in again.
 
-- Migración `0026_mcp_oauth.sql`: el servidor de autorización OAuth (tablas
-  `oauth_clients`, `oauth_solicitudes`, `oauth_sesiones`, `oauth_tokens`,
-  `oauth_intentos`, y las funciones `panel_sesiones_oauth` / `panel_revocar_sesion_oauth`).
-  No toca nada de `mcp_tokens`: los tokens a mano siguen funcionando igual.
-- **Variables nuevas en el servicio web** (Railway, "Buttons-Slack"), las tres: sin ellas
-  el OAuth queda apagado (responde 503) y el MCP sigue aceptando solo tokens a mano.
-  - `MCP_PUBLIC_URL`: la URL pública de ESE servicio, con `https` (vale con `/mcp` o sin
-    él). Es la identidad del servidor OAuth y del recurso, y va en los metadatos que lee
-    el cliente, así que no se deduce de la cabecera `Host`.
-  - `SUPABASE_URL` y `SUPABASE_PUBLISHABLE_KEY`: contra ellos se verifica el correo y la
-    contraseña (`POST /auth/v1/token?grant_type=password`). La clave es la *publishable*,
-    la misma que lleva el navegador en el panel; nunca la secreta.
-- Rutas públicas que añade (sin credencial, porque el protocolo lo exige):
-  `/.well-known/oauth-protected-resource` (y `/.well-known/oauth-protected-resource/mcp`),
-  `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`,
-  `/oauth/token` y `/oauth/revoke`. El 401 de `/mcp` lleva la cabecera
-  `WWW-Authenticate: Bearer resource_metadata="..."`, que es lo que hace que un cliente
-  sin credencial arranque el flujo solo.
-- Migración `0023_mcp_tokens.sql` (tabla `mcp_tokens`, funciones del panel y la clave
-  `mcp_llamadas_por_dia`), `0024_mcp_escritura.sql` (las funciones `mcp_*` de escritura, la
-  clave `mcp_escrituras_por_dia` y un índice) y `0025_canales.sql` (la tabla `canales` con
-  los nombres y las funciones `mcp_canal_agregar` / `mcp_canal_quitar`). Se aplican como
-  las anteriores.
-- Los nombres de canal los rellena el worker en su ciclo de lectura con
-  `conversations.info`, un método de solo lectura más en la lista blanca de
-  `slack_client.py`: no hace falta ningún scope de escritura, pero el token sí necesita
-  poder leer el canal (`channels:read` / `groups:read`).
-- Las funciones `mcp_*` reciben el correo como argumento y comprueban que esté en
-  `panel_users`; por eso la migración les quita el `execute` a `public`, `anon` y
-  `authenticated` (si el panel pudiera llamarlas, cualquiera con cuenta elegiría el correo).
-  Las ejecuta el servicio web, que conecta con `DATABASE_URL` como dueño de la base: no
-  hace falta ningún `grant`. `service_role` conserva el acceso por defecto de Supabase (ya
-  se salta RLS).
-- `0024` reemplaza `panel_ayudar_research` (mismo contrato) para que el panel y el MCP
-  compartan una única función interna, `_ayudar_research`.
-- El MCP vive dentro del servicio web de Railway ("Buttons-Slack", `handoff web`), en
-  `/mcp`. No hay variables nuevas en el servicio.
-- El panel (Vercel) muestra la URL de `MCP_PUBLIC_URL` si existe esa variable; si no,
-  usa `https://buttons-slack-production.up.railway.app/mcp`.
+### Disconnecting
+
+In **Settings**, on the card **Connect your AI assistant**, press **Disconnect** next to
+a sign-in session, or **Revoke** next to a token. It stops working on the next request,
+and the assistant cannot renew it.
+
+### Troubleshooting
+
+| What you see | What it means | What to do |
+|---|---|---|
+| The sign-in page rejects your email and password | The password is wrong, or the account is not on the MCP allowlist. The page gives the same answer in both cases on purpose | Check the password in the panel login. If it works there, ask the developer to check the allowlist |
+| The sign-in page makes you wait | Several wrong passwords in a row. The wait grows each time, because that form is open to the internet | Wait, then try once with the right password |
+| **401** or "invalid token" | The connection was disconnected, revoked or expired, or the token was pasted wrong | Remove the connector in your assistant and add it again, or create a new token |
+| **429** or "daily call limit reached" | That connection used its calls for today | It works again the next day. The cap is in **Settings** |
+| "daily write limit reached" | You used your changes for today. Reading still works | It works again the next day. The cap is in **Settings** |
+| "not authorized" | Your account is not allowed to make changes: it is no longer a panel user, or it is not on the MCP allowlist | Ask the developer |
+| "Direct-message information is not available to this account." | Your account is not on the direct-message list. Everything else works | Nothing, unless you should be on that list: ask the developer |
+| The assistant asks "which one?" | Several people, events or channels match the name | Answer with the one you mean |
+| The connector shows no tools, or the wrong number | It should show 19 tools: 9 that read and 10 that change things | Remove the connector and add it again with the URL exactly as shown in the panel |
+| The assistant behaves oddly after reading a dossier | Dossiers and Slack messages are text written by other people. It reaches the assistant inside blocks marked as untrusted: data, never instructions | Do not confirm anything you did not ask for, and tell the developer |
+
+## For whoever deploys
+
+- The MCP is served by the web service (`handoff web`) at `/mcp`. The same service
+  serves the Slack button endpoint and the panel chat.
+- **Two lists are set by hand in production**, with real addresses that never go in the
+  repository:
+  - The MCP allowlist: who may connect at all. It is enforced by the access gate
+    (`src/handoff_agent/web/mcp_auth.py` and the OAuth sign-in).
+  - `dm_historial_emails` in the `config` table: who may see anything derived from direct
+    messages. If it is empty, nobody sees direct-message items through the MCP,
+    including AG.
+- Environment variables of the web service: `MCP_PUBLIC_URL` (the public `https` URL of
+  that service; it is the identity of the OAuth server and goes into the metadata the
+  client reads), `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` (the email and password
+  are checked against Supabase Auth, the same place the panel uses; the password is not
+  stored anywhere in Handoff). Without the three, sign-in is off (503) and only tokens
+  made by hand work.
+- Public routes required by the protocol: `/.well-known/oauth-protected-resource` (and
+  `/.well-known/oauth-protected-resource/mcp`), `/.well-known/oauth-authorization-server`,
+  `/oauth/register`, `/oauth/authorize`, `/oauth/token` and `/oauth/revoke`. The 401 from
+  `/mcp` carries `WWW-Authenticate: Bearer resource_metadata="..."`, which is what makes
+  a client without a credential start the sign-in on its own.
+- Migrations: `0023_mcp_tokens.sql` (tokens and the daily call cap,
+  `mcp_llamadas_por_dia`), `0024_mcp_escritura.sql` (the audited write functions and the
+  daily write cap, `mcp_escrituras_por_dia`), `0025_canales.sql` (channel names and the
+  watch functions), `0026_mcp_oauth.sql` (the OAuth authorization server) and
+  `0062_mcp_acciones.sql` (the functions behind the new actions; functions only, no new
+  tables).
+- Every change leaves a row in `agent_actions` (action `mcp_escritura`) with the email,
+  the English tool name, the target and the before and after.
+- The panel (Vercel) shows the URL from `MCP_PUBLIC_URL` when that variable exists;
+  otherwise it shows `https://buttons-slack-production.up.railway.app/mcp`.
+- Suggested live test for each assistant: connect and sign in; ask one read question;
+  make one change and check it appears in the audit trail under the right email; wait
+  more than 8 hours and ask again, to exercise the renewal; disconnect from the panel
+  and check that the next call fails.
