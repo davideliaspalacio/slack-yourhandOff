@@ -52,7 +52,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
@@ -299,10 +299,11 @@ def _comodines(texto: str) -> str:
 def mark_contacted(
     person: PERSONA,
     outcome: Annotated[
-        Literal["none", "call_booked", "waiting_on_reply", "not_a_fit"],
+        str,
         Field(
+            json_schema_extra={"enum": ["none", "call_booked", "waiting_on_reply", "not_a_fit"]},
             description="How the contact went, if the person said; 'none' leaves it "
-            "unanswered. Default 'none'."
+            "unanswered. Default 'none'.",
         ),
     ] = "none",
     note: Annotated[
@@ -459,10 +460,11 @@ def mark_replied(person: PERSONA) -> dict:
 def discard_person(
     person: PERSONA,
     reason: Annotated[
-        Literal["not_qualified", "other"],
+        str,
         Field(
+            json_schema_extra={"enum": ["not_qualified", "other"]},
             description="Why: 'not_qualified' when the person is not a fit for Handoff, "
-            "'other' for anything else. Default 'other'."
+            "'other' for anything else. Default 'other'.",
         ),
     ] = "other",
     note: Annotated[
@@ -675,8 +677,11 @@ def update_research_info(
         ),
     ] = "",
     clear: Annotated[
-        Literal["none", "company", "website", "links", "notes"],
-        Field(description="Erase one of the stored fields. Default 'none'."),
+        str,
+        Field(
+            json_schema_extra={"enum": ["none", "company", "website", "links", "notes"]},
+            description="Erase one of the stored fields. Default 'none'.",
+        ),
     ] = "none",
 ) -> dict:
     """CHANGES what the team knows about a person that the agent got wrong or could not find (real company, website, useful links, notes) and QUEUES a new research with that information, the same as Help the research in the panel. Research costs money, within the usual hourly and monthly caps; a discarded person is not researched. Only what you pass changes. Only call it when the person explicitly asks. Returns what is now stored and whether research was queued."""
@@ -796,8 +801,11 @@ def research_person_again(person: PERSONA) -> dict:
 def set_person_status(
     person: PERSONA,
     status: Annotated[
-        Literal["new", "researched", "client"],
-        Field(description="The new status: 'client', or 'researched' or 'new' to undo a mark."),
+        str,
+        Field(
+            json_schema_extra={"enum": ["new", "researched", "client"]},
+            description="The new status: 'client', or 'researched' or 'new' to undo a mark.",
+        ),
     ],
     reason: Annotated[
         str, Field(description="Optional reason, kept in the audit log. Default empty.")
@@ -906,7 +914,7 @@ def _resolver_canal(cur, referencia: str) -> str:
     )
     raise ToolError(
         "unknown channel: use the channel name or the id Slack shows at the bottom of the "
-        f"channel details (C… or G…). Known channels: {pista or 'none yet'}"
+        f"channel details (it starts with C or G). Known channels: {pista or 'none yet'}"
     )
 
 

@@ -47,7 +47,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Annotated, Literal
+from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -656,8 +656,11 @@ def _fecha_iso(valor: object) -> datetime | None:
 @mcp.tool(title="Get attention list", description=_DESC_ATENCION, annotations=_LEE)
 def get_attention_list(
     section: Annotated[
-        Literal["all", "red_alerts", "replies", "leads", "introductions"],
-        Field(description="Which part of the list to return; 'all' returns every part."),
+        str,
+        Field(
+            json_schema_extra={"enum": ["all", "red_alerts", "replies", "leads", "introductions"]},
+            description="Which part of the list to return; 'all' returns every part.",
+        ),
     ] = "all",
     limit: Annotated[int, Field(description="Maximum items per section, 1 to 50.")] = 10,
 ) -> dict:
@@ -785,10 +788,21 @@ def find_people(
         str, Field(description="Part of a person's name or company; empty lists everyone.")
     ] = "",
     status: Annotated[
-        Literal[
-            "any", "new", "researched", "research_incomplete", "contacted", "client", "discarded"
-        ],
-        Field(description="Only people in this status; 'any' means no filter."),
+        str,
+        Field(
+            json_schema_extra={
+                "enum": [
+                    "any",
+                    "new",
+                    "researched",
+                    "research_incomplete",
+                    "contacted",
+                    "client",
+                    "discarded",
+                ]
+            },
+            description="Only people in this status; 'any' means no filter.",
+        ),
     ] = "any",
     min_fit: Annotated[int, Field(description="Minimum fit score 1 to 3; 0 means no filter.")] = 0,
     active_within_days: Annotated[
@@ -1228,19 +1242,24 @@ _DESC_SENALES = (
 def list_signals(
     days: Annotated[int, Field(description="Look back this many days, 1 to 3650.")] = 7,
     type: Annotated[
-        Literal[
-            "any",
-            "hiring",
-            "customer_support",
-            "operations",
-            "assistant",
-            "back_office",
-            "sales",
-            "recruiting",
-            "accounting",
-            "engineering",
-        ],
-        Field(description="Only signals of this kind of need; 'any' means no filter."),
+        str,
+        Field(
+            json_schema_extra={
+                "enum": [
+                    "any",
+                    "hiring",
+                    "customer_support",
+                    "operations",
+                    "assistant",
+                    "back_office",
+                    "sales",
+                    "recruiting",
+                    "accounting",
+                    "engineering",
+                ]
+            },
+            description="Only signals of this kind of need; 'any' means no filter.",
+        ),
     ] = "any",
     channel: Annotated[
         str,
@@ -1592,10 +1611,11 @@ def _marcador(lunes: date, c: dict) -> dict:
 @mcp.tool(title="Get weekly scoreboard", description=_DESC_MARCADOR, annotations=_LEE)
 def get_weekly_scoreboard(
     week: Annotated[
-        Literal["last_week", "this_week"],
+        str,
         Field(
+            json_schema_extra={"enum": ["last_week", "this_week"]},
             description="Which Monday-to-Sunday week: 'last_week' (the last complete one) "
-            "or 'this_week' (so far)."
+            "or 'this_week' (so far).",
         ),
     ] = "last_week",
 ) -> dict:
@@ -1860,10 +1880,11 @@ _DESC_CANALES = (
 @mcp.tool(title="List channels", description=_DESC_CANALES, annotations=_LEE)
 def list_channels(
     scope: Annotated[
-        Literal["watched", "all"],
+        str,
         Field(
+            json_schema_extra={"enum": ["watched", "all"]},
             description="'watched' lists the channels the agent reads; 'all' lists every "
-            "Founders Club channel the agent knows."
+            "Founders Club channel the agent knows.",
         ),
     ] = "watched",
 ) -> dict:

@@ -78,8 +78,9 @@ ve el asistente y la persona está en inglés: nombres de herramientas, parámet
 respuestas, errores y la página de entrada.
 
 - **Quién entra:** solo las cuentas de la lista de acceso del MCP (hoy dos: AG y quien
-  desarrolla). Tener usuario del panel ya no basta. La lista se pone a mano en
-  producción y no hay ningún correo real en el repo.
+  desarrolla). Tener usuario del panel ya no basta. La lista es la clave `mcp_emails` de
+  `config` (migración `0061`): nace vacía, vacía es nadie, se pone a mano en producción
+  y no hay ningún correo real en el repo.
 - **Cómo se conecta:** se añade un conector con la URL (Settings → *Connect your AI
   assistant* → *Copy URL*) y se entra con el correo y la contraseña del panel (OAuth 2.1,
   migración `0026`). Para los clientes que piden un token en vez de abrir una página,

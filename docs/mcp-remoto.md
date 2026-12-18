@@ -16,9 +16,11 @@ come back in English. Nothing from the project needs to be installed.
 developer.
 
 - Having a panel user is **no longer enough**. A correct email and password for an
-  account that is not on the allowlist gets no access.
+  account that is not on the allowlist gets no access: the sign-in page refuses it, the
+  panel refuses to create a token for it, and a connection made earlier stops working.
+- You need both: a panel user **and** a place on the allowlist.
 - The allowlist is set by hand in production. It cannot be changed from the panel or
-  from an assistant.
+  from an assistant. Taking someone off it cuts their access on their next request.
 - Your access is yours. Do not share a connection or a token with anyone.
 
 ## 3. Connect your assistant
@@ -300,12 +302,15 @@ and the assistant cannot renew it.
 
 | What you see | What it means | What to do |
 |---|---|---|
-| The sign-in page rejects your email and password | The password is wrong, or the account is not on the MCP allowlist. The page gives the same answer in both cases on purpose | Check the password in the panel login. If it works there, ask the developer to check the allowlist |
+| The sign-in page says "Incorrect email or password." | The password is wrong (the page says the same for any email, on the list or not) | Check the password in the panel login |
+| The sign-in page says "This account is not allowed to connect an assistant to Handoff. Access is limited to an approved list of people." | The password was right, but the account is not on the MCP allowlist | Ask the developer |
+| **403** or "This account is not allowed to use the Handoff MCP server. Access is limited to an approved list of people." | The connection is valid, but its owner is no longer on the MCP allowlist (or no longer a panel user). Signing in again does not fix it | Ask the developer |
+| **Create token** in the panel answers "not authorized: assistant access is limited to an approved list of people" | Your account is not on the MCP allowlist | Ask the developer |
 | The sign-in page makes you wait | Several wrong passwords in a row. The wait grows each time, because that form is open to the internet | Wait, then try once with the right password |
 | **401** or "invalid token" | The connection was disconnected, revoked or expired, or the token was pasted wrong | Remove the connector in your assistant and add it again, or create a new token |
-| **429** or "daily call limit reached" | That connection used its calls for today | It works again the next day. The cap is in **Settings** |
+| "Daily call limit reached. Try again tomorrow." | That connection used its calls for today. Nothing was run | It works again the next day. The cap is in **Settings** |
 | "daily write limit reached" | You used your changes for today. Reading still works | It works again the next day. The cap is in **Settings** |
-| "not authorized" | Your account is not allowed to make changes: it is no longer a panel user, or it is not on the MCP allowlist | Ask the developer |
+| "invalid ... use one of: ..." | The assistant passed a value the tool does not accept. The message lists the valid ones | Usually the assistant corrects itself; if not, say it in other words |
 | "Direct-message information is not available to this account." | Your account is not on the direct-message list. Everything else works | Nothing, unless you should be on that list: ask the developer |
 | The assistant asks "which one?" | Several people, events or channels match the name | Answer with the one you mean |
 | The connector shows no tools, or the wrong number | It should show 19 tools: 9 that read and 10 that change things | Remove the connector and add it again with the URL exactly as shown in the panel |
@@ -317,8 +322,19 @@ and the assistant cannot renew it.
   serves the Slack button endpoint and the panel chat.
 - **Two lists are set by hand in production**, with real addresses that never go in the
   repository:
-  - The MCP allowlist: who may connect at all. It is enforced by the access gate
-    (`src/handoff_agent/web/mcp_auth.py` and the OAuth sign-in).
+  - `mcp_emails` in the `config` table: the MCP allowlist, who may connect at all
+    (migration `0061_mcp_solo_permitidos.sql`). **The migration creates it empty, and
+    empty means nobody**: right after it is applied the MCP is closed to everyone,
+    including connections that worked before, until the addresses are written:
+
+    ```sql
+    update config set value = '["first@example.com", "second@example.com"]'::jsonb
+     where key = 'mcp_emails';
+    ```
+
+    Lowercase addresses, and each one must also be a panel user. It is checked on every
+    request (`src/handoff_agent/web/mcp_auth.py`), at sign-in, when the sign-in is
+    renewed, and when a token is created in the panel. No restart is needed.
   - `dm_historial_emails` in the `config` table: who may see anything derived from direct
     messages. If it is empty, nobody sees direct-message items through the MCP,
     including AG.
@@ -336,7 +352,8 @@ and the assistant cannot renew it.
 - Migrations: `0023_mcp_tokens.sql` (tokens and the daily call cap,
   `mcp_llamadas_por_dia`), `0024_mcp_escritura.sql` (the audited write functions and the
   daily write cap, `mcp_escrituras_por_dia`), `0025_canales.sql` (channel names and the
-  watch functions), `0026_mcp_oauth.sql` (the OAuth authorization server) and
+  watch functions), `0026_mcp_oauth.sql` (the OAuth authorization server),
+  `0061_mcp_solo_permitidos.sql` (the allowlist `mcp_emails`, seeded empty) and
   `0062_mcp_acciones.sql` (the functions behind the new actions; functions only, no new
   tables).
 - Every change leaves a row in `agent_actions` (action `mcp_escritura`) with the email,

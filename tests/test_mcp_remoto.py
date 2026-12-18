@@ -1351,9 +1351,11 @@ def test_find_people_rejects_an_unknown_status(datos):
 
 
 async def test_an_invalid_enum_through_the_protocol_is_an_error_that_lists_the_values(datos):
-    with pytest.raises(ToolError, match="'any', 'new', 'researched'"):
+    with pytest.raises(
+        ToolError, match="Invalid status 'contactado'. Use one of: any, new, researched"
+    ):
         await mcp_remoto.mcp.call_tool("find_people", {"status": "contactado"})
-    with pytest.raises(ToolError, match="'last_week' or 'this_week'"):
+    with pytest.raises(ToolError, match="Invalid week 'ayer'. Use one of: last_week, this_week"):
         await mcp_remoto.mcp.call_tool("get_weekly_scoreboard", {"week": "ayer"})
 
 
